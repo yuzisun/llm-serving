@@ -1,0 +1,11 @@
+{
+  "status": "UNCALIBRATED placeholder: values are plausible guesses, NOT fitted to the L4. Replace from E0 training trials; validate on held-out workloads (E0e) before using emulated results.",
+  "block_size": 16,
+  "kv_blocks": 4096,
+  "max_num_seqs": 32,
+  "max_batched_tokens": 2048,
+  "step_base_s": 0.012,
+  "step_per_seq_s": 0.0008,
+  "prefill_per_token_s": 0.00012,
+  "startup_s": [20, 25, 30, 35, 45]
+}

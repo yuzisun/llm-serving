@@ -1,4 +1,4 @@
-.PHONY: guard test sim1 compare epp-test epp-build
+.PHONY: guard test sim1 compare epp-test epp-build emulator
 
 guard:
 	@scripts/guard-context.sh
@@ -17,3 +17,6 @@ epp-test:
 
 epp-build:
 	cd epp-plugin && go build -o ../bin/llm-serving-epp .
+
+emulator:
+	uv run python -m emulator.server --port 8000 --startup-s 0
