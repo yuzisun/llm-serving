@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM mirror.gcr.io/library/python:3.12-slim
 WORKDIR /app
 COPY emulator/ /app/emulator/
 RUN useradd -u 1000 app
