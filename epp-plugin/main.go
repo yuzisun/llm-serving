@@ -9,12 +9,14 @@ import (
 	"github.com/llm-d/llm-d-router/cmd/epp/runner"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 
+	"github.com/yuzisun/llm-serving/epp-plugin/blch"
 	"github.com/yuzisun/llm-serving/epp-plugin/probe"
 )
 
 // registerPlugins adds this repo's plugins to the framework registry.
 func registerPlugins() {
 	fwkplugin.Register(probe.Type, fwkplugin.StabilityBeta, probe.Factory)
+	fwkplugin.Register(blch.Type, fwkplugin.StabilityBeta, blch.Factory)
 }
 
 func main() {
