@@ -134,3 +134,22 @@ Emulated workers, not vLLM: this proves gateway/EPP/plugin behaviour, not model 
   load-factor spill (these runs never exceeded the cap; `spill`/`overflow` stayed 0).
 - Gateway timeouts shorter than generation time with the policy in place (only the 15 s default was exercised).
 - Real vLLM workers (L4 not yet acquired).
+
+## Two EPP replicas and load-factor spill (same setup, EPP `replicas: 2`, no leader election)
+**Spill under a hot key: proven.** 80 concurrent streams of one prompt (`loadFactor 1.25`, 4 pods): pods held 25/25/25/5
+in flight (cap 26), 55 spilled, 0 overflow, 80/80 streams completed. The emulator pods' own `num_requests_running`
+matched the plugin's per-node load exactly (25/25/25/5), so the plugin's accounting agrees with the workers. Without the
+bound, all 80 would have gone to the key's home pod.
+
+**Envoy used only one EPP replica.** Across 40 distinct-prompt requests and the 80-stream burst, one replica counted every
+acquire and the other counted none (the ext_proc gRPC connection goes to a single pod through the Service). So two
+replicas behave as **hot standby, not shared load**; the split-counter concern in the plan does not arise in this topology,
+but it is not guaranteed and was not forced either way (a headless Service or several Envoy replicas could change it).
+
+**Failover with a standby: no errors.** Force-killing the active replica during a 45 s probe: 106/106 requests returned 200
+(slowest 0.38 s), versus 15/94 failing with a single replica. The former standby then counted 101 acquires, so it took over;
+the few requests in the switch-over moment were likely routed fail-open (no affinity, not counted) but did not fail.
+The killed replica's reservations vanished with it; in-flight streams were unaffected.
+
+**Still not proven:** shared load across two active EPPs; leader-election mode; gateway timeouts shorter than a generation
+with the policy in place; real vLLM workers; behaviour at emulator saturation (queueing, KV pressure) under the router.
