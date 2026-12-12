@@ -60,6 +60,8 @@ type Stats struct {
 	Acquired, Spilled, Overflow, NoKey, NoCandidate atomic.Int64
 	MembershipFallback, Committed, CommitMismatch   atomic.Int64
 	Released, TentativeExpired                      atomic.Int64
+	// Released split by the hook that did it.
+	ReleasedAtEndOfStream, ReleasedAsAbandoned atomic.Int64
 }
 
 type tentative struct {
@@ -78,9 +80,10 @@ type Plugin struct {
 
 	syncMu sync.Mutex // serializes membership reconciliation
 
-	mu    sync.Mutex
-	tent  map[string]tentative // reservations not yet committed by PreRequest
-	Stats Stats
+	mu     sync.Mutex
+	tent   map[string]tentative // reservations not yet committed by PreRequest
+	causes map[string]int64     // end-of-stream notifications by termination cause
+	Stats  Stats
 }
 
 var (
@@ -122,7 +125,7 @@ func New(name string, p Params, members func() []types.NamespacedName) (*Plugin,
 	}
 	return &Plugin{
 		name: name, router: r, members: members, keyHeader: strings.ToLower(p.KeyHeader),
-		keyBytes: p.KeyPrefixBytes, ttl: ttl, now: time.Now, tent: map[string]tentative{},
+		keyBytes: p.KeyPrefixBytes, ttl: ttl, now: time.Now, tent: map[string]tentative{}, causes: map[string]int64{},
 	}, nil
 }
 
@@ -150,6 +153,17 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 
 func (p *Plugin) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: Type, Name: p.name}
+}
+
+// EndOfStreamCauses returns how many end-of-stream notifications arrived per termination cause.
+func (p *Plugin) EndOfStreamCauses() map[string]int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make(map[string]int64, len(p.causes))
+	for k, v := range p.causes {
+		out[k] = v
+	}
+	return out
 }
 
 // Load exposes the router's in-flight count for a node (tests and metrics).
@@ -309,25 +323,29 @@ func (p *Plugin) PreRequest(_ context.Context, req *fwksched.InferenceRequest, r
 	return nil
 }
 
-func (p *Plugin) release(requestID string) {
+func (p *Plugin) release(requestID string, by *atomic.Int64) {
 	p.mu.Lock()
 	delete(p.tent, requestID)
 	p.mu.Unlock()
 	if p.router.Release(requestID) {
 		p.Stats.Released.Add(1)
+		by.Add(1)
 	}
 }
 
 // ResponseBody releases on the final chunk, whatever the termination cause.
 func (p *Plugin) ResponseBody(_ context.Context, req *fwksched.InferenceRequest, resp *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
 	if resp != nil && resp.EndOfStream {
-		p.release(req.RequestID)
+		p.mu.Lock()
+		p.causes[string(resp.TerminationCause)]++
+		p.mu.Unlock()
+		p.release(req.RequestID, &p.Stats.ReleasedAtEndOfStream)
 	}
 }
 
 // RequestAbandoned releases a request that will never reach response handling.
 func (p *Plugin) RequestAbandoned(_ context.Context, req *fwksched.InferenceRequest) {
-	p.release(req.RequestID)
+	p.release(req.RequestID, &p.Stats.ReleasedAsAbandoned)
 }
 
 // sweep releases tentative reservations older than the TTL (requests that died between Filter

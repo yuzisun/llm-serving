@@ -39,3 +39,6 @@ Decision for the real plugin: list the saturation detector explicitly **before**
 
 ### Other notes
 - The loader also injects flow-control policies, request parsers and a metrics data source. They are registered by the runner at startup; the tests copy the needed registrations from v1.1.0 `runner.go` (`stock_test.go`), which must be re-checked on every version bump.
+
+## Lifecycle tests (`lifecycle/`)
+`go test ./lifecycle/` starts the real EPP in-process and drives it over ext_proc as Envoy would; see `docs/COMPATIBILITY.md` for the per-path table and what is still unproven (real gateway, EPP restart, two replicas). The package mutates `os.Args` and calls `runner.Run` once per test binary, so keep it a separate package.
