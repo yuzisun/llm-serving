@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -144,6 +145,9 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 	pl, err := New(name, p, members)
 	if err != nil {
 		return nil, err
+	}
+	if err := pl.RegisterMetrics(ctrlmetrics.Registry); err != nil {
+		return nil, fmt.Errorf("%s: register metrics: %w", Type, err)
 	}
 	if handle != nil && handle.Context() != nil {
 		go pl.sweepLoop(handle.Context())
