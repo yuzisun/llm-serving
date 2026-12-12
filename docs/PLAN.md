@@ -1,30 +1,47 @@
 # Plan: Reproducible LLM serving cluster (KServe LLMInferenceService + vLLM) with bounded-load consistent-hash routing
 
+> **Revision 2:** The project has only **1× L4 GPU** of quota, so the model target changes from Qwen3 ~35B to a **small model on the L4**. Multi-replica behaviour (routing, autoscaling, rollouts) is validated with replicas calibrated against the real L4 numbers. See "Constraints found" and "Replica strategy".
+
 ## Context
-The repo `/Users/dsun20/github/llm-serving` is empty and has no commits. The goal is a small cluster that anyone can rebuild, serving a Qwen3 ~35B-class model on GKE (`llm-serving` cluster, project `kubeflow-dsun`). It has three parts:
+The repo `/Users/dsun20/github/llm-serving` holds only this plan. The goal is a small cluster that anyone can rebuild, serving a small Qwen3 model with vLLM on GKE (`llm-serving`, `us-east4`, project `kubeflow-dsun`). It has three parts:
 1. A router that balances cache reuse, load, and stability. The algorithm is a VirtualNodeRouter plus a BoundedLoadRouter, checked in a discrete-event simulator (`sim1`, 20K requests).
 2. A KServe LLMInferenceService running vLLM replicas behind a gateway and endpoint picker. Replicas autoscale on LLM metrics.
 3. A repeatable baseline under sustained traffic, with end-to-end tracing, and experiments for rollouts, restarts and failures. GPUs are scarce, so there is **no surge or blue-green capacity**. Everything is tuned for **goodput**: the share of requests that meet the TTFT and TPOT SLOs without errors.
 
-Environment facts found:
-- `gcloud` is **not installed**.
-- The current kubectl context is `ai-gateway-qa-01-ob`, a different cluster. **All scripts will refuse to run unless the context is the GKE `llm-serving` one.**
-- `uv` has Python 3.12. `kubectl` and `helm` are present. `kind` is not needed.
+## Constraints found (read-only inventory, 2026-12-12)
+- Cluster `llm-serving`, `us-east4` (zones a/b/c), GKE 1.37.1, default compute class `autopilot`, node auto-provisioning on spot `ek-standard-8` CPU nodes, 1 node, **no GPU node pool**. Managed Prometheus is on. GCS FUSE CSI is available.
+- Quota in `us-east4`: **L4 = 1**, T4/V100/P100/P4 = 1 each, **A100/H100 = 0**, **`GPUS_ALL_REGIONS` = 0** (this may block even the one L4 until it is raised), CPUs 200.
+- `kubectl` is **blocked** from the laptop: the Bloomberg proxy breaks TLS verification for the API endpoint, and bypassing the proxy times out. This must be fixed before any in-cluster work (Phase 0).
+- Account: `gcloud` is logged in as `dansun1981@gmail.com`; the kubectl context is `gke_kubeflow-dsun_us-east4_llm-serving`. Work context `ai-gateway-qa-01-ob` must never be touched by this project.
+
+## Model choice (fits one 24 GB L4)
+- **Primary:** `Qwen/Qwen3-8B` in FP8, or AWQ-int4 if FP8 is not supported on the L4 (Ada supports FP8). About 8–9 GB of weights leaves about 10 GB for KV cache at `--gpu-memory-utilization 0.90`, with `--max-model-len 8192`.
+- **Fallback / cheap smoke test:** `Qwen/Qwen3-0.6B` or `Qwen3-1.7B`.
+- The model is an overlay value, so a bigger model is a config change if quota is ever raised. The 35B overlay is kept as a documented, untested stub.
+
+## Replica strategy (one GPU, but the router and autoscaler need many replicas)
+1. **Real replica (1×):** one vLLM pod on the L4. This is the source of truth for per-replica numbers: tokens/s/user, tokens/s/GPU, TTFT, TPOT, prefix-cache hit rate, and the concurrency curve.
+2. **Calibration:** E0 on the real replica fits a latency model: prefill time vs. uncached prompt tokens, decode time per token vs. batch size, and the saturation point.
+3. **Emulated replicas (N×, CPU nodes):** a `vllm-emulator` server speaks the OpenAI streaming API and exposes the same `vllm:*` Prometheus metrics (queue depth, KV usage, prefix-cache hits) and OTel spans. It uses the calibrated model, an LRU prefix cache, and the same slot/queue behaviour as the simulator. Router, autoscaling, rollout, restart and failure experiments run against 4–8 of these through the **real** gateway, EPP, KEDA and probes.
+4. **Optional stretch:** GPU time-slicing of the L4 (several small-model pods sharing the GPU) to get real multi-replica vLLM. Only if Autopilot allows it. Per-GPU throughput numbers from that mode are not comparable and are labelled as such.
+5. Every results table says which replica type produced it (`real-L4` or `emulated`). Rollout and restart numbers for the single real replica show a full outage, because N=1. That is reported honestly and is not counted as the HA result.
 
 ## Repo layout
 ```
 pyproject.toml, uv.lock, Makefile, README.md
 router/            ring.py (VirtualNodeRouter), bounded.py (BoundedLoadRouter), hashing.py
 sim/               workload.py, engine.py (discrete-event), report.py, sim1.py
-tests/             test_ring.py, test_bounded.py, test_sim.py
+emulator/          vllm_emulator.py (OpenAI streaming + vllm:* metrics + OTel), calibration.json, Dockerfile
+tests/             test_ring.py, test_bounded.py, test_sim.py, test_emulator.py
 deploy/            kustomize: base/ (LLMInferenceService, EPP config, KEDA, PDB),
-                   overlays/dev-small (Qwen3-0.6B/8B), overlays/qwen3-35b (target)
+                   overlays/l4-real (Qwen3-8B FP8), overlays/emulated (N CPU replicas),
+                   overlays/qwen3-35b (untested stub)
 platform/          helm values + install scripts: cert-manager, Gateway API + Inference Extension CRDs,
-                   KServe (LLMInferenceService controller), KEDA, kube-prometheus-stack, OTel collector, Tempo
+                   KServe (LLMInferenceService controller), KEDA, OTel collector, Tempo
 bench/             loadgen.py (async streaming client), experiments/*.yaml, chaos.py, analyze.py
 observability/     grafana dashboards (JSON), PrometheusRules (SLO burn), otel-collector config
 scripts/           guard-context.sh, bootstrap.sh, teardown.sh
-docs/              RESULTS.md (baseline + experiment reports), RUNBOOK.md (rollout/rollback)
+docs/              PLAN.md, RESULTS.md (baseline + experiment reports), RUNBOOK.md (rollout/rollback)
 ```
 
 ## Phase 1: Router and simulator (runs locally, no cluster)
@@ -70,17 +87,13 @@ docs/              RESULTS.md (baseline + experiment reports), RUNBOOK.md (rollo
 - `load_factor < 1` is rejected.
 - The sim conserves requests: completed = issued.
 
-## Phase 0: Cluster access (needs you, done once)
-1. Install the gcloud SDK (`brew install --cask google-cloud-sdk`). Then run `! gcloud auth login` as dansun1981@gmail.com and `gcloud config set project kubeflow-dsun`.
-2. `gcloud container clusters get-credentials llm-serving --project kubeflow-dsun` creates the context `gke_kubeflow-dsun_<loc>_llm-serving`.
-3. `scripts/guard-context.sh` aborts if the context does not match. Every Makefile target that touches the cluster calls it first, and the work context `ai-gateway-qa-01-ob` is never touched.
-4. Read-only inventory:
-   - node pools, GPU type and count, quota (`gcloud compute regions describe`)
-   - whether the GKE Gateway API and Managed Prometheus are enabled
-
-   This decides the model profile:
-   - **Target:** Qwen3 ~35B-class (Qwen3-30B-A3B / Qwen3.5-35B-A3B) in **FP8**, on 1× H100/A100-80GB per replica, or TP=2 on 2× L4.
-   - **dev-small:** Qwen3-8B (or 0.6B) on 1× L4, to validate the pipeline cheaply first.
+## Phase 0: Cluster access (blockers, in order)
+1. ✅ gcloud installed; Python 3.12 and the corporate CA bundle configured; logged in as dansun1981@gmail.com.
+2. ✅ `get-credentials` done; read-only inventory done (see "Constraints found").
+3. **kubectl access:** find a working path through the proxy (check how `~/gke_inference` reaches its clusters: internal ingress/DNS endpoint, trusting the cluster CA for kubectl, or running kubectl from a VM or Cloud Shell inside GCP). Success means `kubectl get nodes` works.
+4. **GPU quota:** request `GPUS_ALL_REGIONS ≥ 1` (and L4 ≥ 1, already granted in `us-east4`). Ask for L4 ×4 if the stretch goal of real multi-replica matters.
+5. `scripts/guard-context.sh` aborts unless the context is `gke_kubeflow-dsun_us-east4_llm-serving`. Every Makefile target that touches the cluster calls it first.
+6. An L4 node comes from a GPU ComputeClass or an Autopilot `nvidia-l4` nodeSelector, in a zone where the quota applies.
 
 ## Phase 2: Platform and serving
 - **Platform**, using pinned versions via helm and kustomize:
@@ -89,22 +102,23 @@ docs/              RESULTS.md (baseline + experiment reports), RUNBOOK.md (rollo
   - a gateway implementation: the GKE Gateway controller, which supports InferencePool natively, with Envoy Gateway as a fallback
   - KServe with the LLMInferenceService controller (llm-d based)
   - KEDA
-  - kube-prometheus-stack with the DCGM exporter
-  - OTel collector and Tempo, or Cloud Trace
-- **`deploy/base/llminferenceservice.yaml`:**
-  - `model.uri: hf://…` and a vLLM container
-  - flags: `--enable-prefix-caching --max-num-seqs --gpu-memory-utilization 0.92 --otlp-traces-endpoint`
+  - metrics via GKE Managed Prometheus (already on; PodMonitoring for vLLM, emulator and EPP) and the DCGM metrics GKE exposes for the L4
+  - OTel collector, exporting to Cloud Trace (no extra storage to run)
+- **`deploy/overlays/l4-real`:**
+  - `model.uri: hf://Qwen/Qwen3-8B` (FP8) and a vLLM container
+  - flags: `--enable-prefix-caching --max-num-seqs --max-model-len 8192 --gpu-memory-utilization 0.90 --otlp-traces-endpoint`
   - `router: {gateway, route, scheduler}`, where the EPP is the endpoint picker
-  - The model weights are pre-staged on a Hyperdisk ML / GCS FUSE volume or an image-streaming cache, so a restart doesn't re-download about 35 GB. This is the biggest lever on recovery time.
+  - The weights are pre-staged on GCS (GCS FUSE) or a PD snapshot, so a restart doesn't re-download. This is the biggest lever on recovery time.
+- **`deploy/overlays/emulated`:** the same LLMInferenceService/InferencePool shape with N emulator pods on CPU nodes, so the gateway, EPP, probes and KEDA see the same interfaces.
 - **Routing in the cluster:**
   - Baseline: the default EPP scorers, which are prefix-cache, queue and kv-utilization.
   - Then a **bounded-load consistent-hash EPP plugin** in Go, implementing the Phase 1 algorithm. The key is the hash of the first N prompt tokens or an `x-prefix-key` header.
-  - The two are compared under the same load. The Python router is the reference implementation and the plugin is cross-checked against it on recorded traces.
+  - The two are compared under the same load, on emulated replicas. The Python router is the reference implementation and the plugin is cross-checked against it on recorded traces.
 - **Autoscaling** with a KEDA ScaledObject on Prometheus:
   - metrics: `vllm:num_requests_waiting` per replica, with a guard on `vllm:kv_cache_usage_perc`
-  - `minReplicas ≥ 2` for HA, `maxReplicas` set to the GPU quota
+  - `minReplicas ≥ 2` for HA on the emulated overlay. `maxReplicas` is bounded by the GPU quota (1 for `l4-real`).
   - a long scale-down stabilization (about 10 min), because a cold start costs minutes
-  - the GPU node pool autoscaler, or NAP, adds nodes
+  - emulated replicas add a realistic startup delay (the measured model-load time of the real replica)
 - **HA and reliability:**
   - replicas spread with topology spread across zones/nodes where quota allows
   - PDB `maxUnavailable: 1`
@@ -114,8 +128,8 @@ docs/              RESULTS.md (baseline + experiment reports), RUNBOOK.md (rollo
   - EPP runs with 2 replicas
 
 ## Phase 3: Rollouts with no spare GPUs
-- Rolling update with `maxSurge: 0, maxUnavailable: 1`. Capacity drops to N-1 during the rollout, never below.
-- **In-place canary:** update one replica, hold it for T minutes, and gate on SLO metrics (TTFT/TPOT p95, error rate, versus the other replicas). If the gate passes, continue one pod at a time. Otherwise roll back automatically. A script drives this; Argo Rollouts is optional.
+- Rolling update with `maxSurge: 0, maxUnavailable: 1`. Capacity drops to N-1 during the rollout, never below. On the single real replica this is a full outage by definition, and it is measured as such (recovery time = pod restart + model load + warmup).
+- **In-place canary** (emulated replicas): update one replica, hold it for T minutes, and gate on SLO metrics (TTFT/TPOT p95, error rate, versus the other replicas). If the gate passes, continue one pod at a time. Otherwise roll back automatically. A script drives this; Argo Rollouts is optional.
 - **Protecting goodput at N-1:**
   - InferenceObjective / criticality-based shedding at the EPP: sheddable traffic gets a fast 429 instead of blowing the latency of critical traffic
   - pre-pulled images and pre-staged weights to shorten the window
@@ -129,19 +143,20 @@ docs/              RESULTS.md (baseline + experiment reports), RUNBOOK.md (rollo
 - it injects W3C `traceparent` headers
 - per request it records TTFT, TPOT, e2e time, tokens, status, the chosen pod (response header) and the trace id
 
-**SLOs** (proposed, can be adjusted): TTFT p95 ≤ 1.0 s, TPOT p95 ≤ 60 ms, error rate < 0.5%. **Goodput** is the share of requests that meet both SLOs without an error.
+**SLOs** (proposed for Qwen3-8B on L4, to be tightened or loosened after E0): TTFT p95 ≤ 1.0 s, TPOT p95 ≤ 60 ms, error rate < 0.5%. **Goodput** is the share of requests that meet both SLOs without an error.
 
-| Exp | What | Key outputs |
-|---|---|---|
-| E0 | Steady state: concurrency sweep 1/4/16/32/64/128, 15 min per level, 3 repeats | tok/s/user, tok/s/GPU, TTFT, TPOT, p50/p95/p99, queue time, GPU util, KV usage, prefix hit rate, goodput |
-| E1 | Rolling update at about 70% load | SLO violations during the rollout, goodput dip, time to recover |
-| E2 | Worker restart (`kubectl delete pod`) and vLLM process kill | errors, retries, how long the EPP takes to stop routing to the pod, cold-cache penalty, recovery time |
-| E3 | Node drain / GPU node loss | same as E2, plus reschedule and model-load time |
-| E4 | Autoscale ramp (2× step and back) | scale-up lag, SLO violations during the ramp, flapping |
-| E5 | Router comparison: round-robin vs default EPP vs bounded-load CH (load_factor sweep) | hit rate, spill, imbalance, goodput |
+| Exp | Replicas | What | Key outputs |
+|---|---|---|---|
+| E0 | real-L4 | Steady state: concurrency sweep 1/2/4/8/16/32/64, 10 min per level, 3 repeats. Also fits the emulator calibration. | tok/s/user, tok/s/GPU, TTFT, TPOT, p50/p95/p99, queue time, GPU util, KV usage, prefix hit rate, goodput |
+| E0e | emulated | Same sweep on the emulator, to check it matches E0 within a stated tolerance | calibration error |
+| E1 | emulated (+ real-L4 as an N=1 outage case) | Rolling update at about 70% load | SLO violations during the rollout, goodput dip, time to recover |
+| E2 | emulated + real-L4 | Worker restart (`kubectl delete pod`) and vLLM process kill | errors, retries, how long the EPP takes to stop routing to the pod, cold-cache penalty, recovery time |
+| E3 | emulated | Node drain / node loss | same as E2, plus reschedule time and model-load time |
+| E4 | emulated | Autoscale ramp (2× step and back) | scale-up lag, SLO violations during the ramp, flapping |
+| E5 | emulated | Router comparison: round-robin vs default EPP vs bounded-load CH (load_factor sweep) | hit rate, spill, imbalance, goodput |
 
 **Tracing across the whole serving path:**
-- OTel spans from the client, gateway (Envoy), EPP (scheduling decision and scores), and vLLM (queue, prefill, decode)
+- OTel spans from the client, gateway (Envoy), EPP (scheduling decision and scores), and vLLM or the emulator (queue, prefill, decode)
 - Prometheus metrics for:
   - routing latency
   - queue time (`vllm:request_queue_time_seconds`)
@@ -153,19 +168,19 @@ docs/              RESULTS.md (baseline + experiment reports), RUNBOOK.md (rollo
 - Grafana dashboards are committed. `bench/analyze.py` joins loadgen records, Prometheus and kube events into `docs/RESULTS.md`.
 
 ## Execution order and checkpoints
-1. Phase 1: router, sim and tests. **Report the sim1 baseline to you** before trying any router tuning.
-2. Phase 0: needs your gcloud login. Inventory GPUs and quota, then confirm the model profile with you.
-3. Phase 2 with dev-small, then E0 smoke at small scale. Then switch to the qwen3-35b overlay.
-4. E0 baseline is recorded and committed. Only after that come E1–E5 and the router/EPP plugin changes, each compared against the baseline.
-5. `scripts/teardown.sh` scales GPU replicas to 0 between sessions to control cost.
+1. Phase 1: router, sim and tests. **Report the sim1 baseline to you** before trying any router tuning. This does not depend on the cluster.
+2. Phase 0 blockers: kubectl path and `GPUS_ALL_REGIONS` quota. Confirm the model (Qwen3-8B FP8) once an L4 node can be scheduled.
+3. Phase 2 with Qwen3-0.6B on the L4 as a smoke test, then Qwen3-8B. Then the emulator and the emulated overlay.
+4. E0 baseline on the real L4 is recorded and committed, with the emulator calibration. Only after that come E1–E5 and the router/EPP plugin changes, each compared against the baseline.
+5. `scripts/teardown.sh` scales the GPU pod to 0 between sessions to control cost.
 
 ## Verification
-- `uv run pytest`: router invariants and sim conservation.
+- `uv run pytest`: router invariants, sim conservation, emulator API/metrics shape.
 - `uv run python -m sim.sim1`: prints the per-replica table and goodput. The same seed must give identical output.
 - Cluster:
   - `make guard` checks the context
   - `kubectl get llminferenceservice`: Ready
-  - a curl through the gateway streams tokens
-  - the trace for that request shows up in Tempo/Cloud Trace with gateway → EPP → vLLM spans
-  - KEDA scales up under the E4 ramp
-- Each experiment writes raw JSON to `results/` and a summary to `docs/RESULTS.md`, so it can be reproduced from the Makefile target.
+  - a curl through the gateway streams tokens from the real L4 replica
+  - the trace for that request shows up in Cloud Trace with gateway → EPP → vLLM spans
+  - KEDA scales the emulated pool up under the E4 ramp
+- Each experiment writes raw JSON to `results/` and a summary to `docs/RESULTS.md`, labelled `real-L4` or `emulated`, so it can be reproduced from the Makefile target.
