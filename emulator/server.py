@@ -1,0 +1,187 @@
+"""vLLM emulator: OpenAI-compatible streaming API + /metrics, driven by emulator.model.Engine.
+
+    uv run python -m emulator.server --port 8000 [--calibration emulator/calibration.json]
+
+Stdlib only (asyncio streams, HTTP/1.1, chunked SSE). OTel spans are not implemented yet.
+"""
+import argparse
+import asyncio
+import json
+import pathlib
+import random
+import time
+import uuid
+
+from .metrics import Metrics
+from .model import Engine, Params, tokenize
+
+MODEL = "emulated-qwen3-8b"
+CAL = pathlib.Path(__file__).with_name("calibration.json")
+
+
+def load_params(path):
+    cal = json.loads(pathlib.Path(path).read_text())
+    keys = Params.__dataclass_fields__.keys()
+    return Params(**{k: v for k, v in cal.items() if k in keys}), cal.get("startup_s", [0])
+
+
+class Server:
+    def __init__(self, params, startup_s=0.0):
+        self.engine, self.metrics = Engine(params), Metrics(MODEL)
+        self.params, self.t0, self.startup_s = params, time.monotonic(), startup_s
+        self.wake, self.streams = asyncio.Event(), {}   # seq id -> asyncio.Queue
+
+    def now(self):
+        return time.monotonic()
+
+    @property
+    def ready(self):
+        return self.now() - self.t0 >= self.startup_s
+
+    async def drive(self):
+        while True:
+            if not self.engine.has_work:
+                self.wake.clear()
+                await self.wake.wait()
+                continue
+            dt, events = self.engine.step(self.now())
+            if dt == 0.0:
+                self.wake.clear()
+                try:
+                    await asyncio.wait_for(self.wake.wait(), 0.05)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            await asyncio.sleep(dt)
+            for ev in events:
+                if ev.done:
+                    self.metrics.on_finish(ev.seq)
+                q = self.streams.get(ev.seq.id)
+                if q:
+                    q.put_nowait(ev)
+
+    # ---- HTTP -----------------------------------------------------------------------
+    async def handle(self, reader, writer):
+        try:
+            line = await reader.readline()
+            if not line:
+                return
+            method, path, _ = line.decode().split(" ", 2)
+            headers = {}
+            while (h := await reader.readline()) not in (b"\r\n", b"\n", b""):
+                k, _, v = h.decode().partition(":")
+                headers[k.strip().lower()] = v.strip()
+            body = await reader.readexactly(int(headers.get("content-length", 0)))
+            path = path.split("?")[0]
+            if method == "GET" and path == "/health":
+                await self.reply(writer, 200, "ok\n")
+            elif method == "GET" and path == "/ready":
+                await self.reply(writer, 200 if self.ready else 503, "ready\n" if self.ready else "starting\n")
+            elif method == "GET" and path == "/metrics":
+                await self.reply(writer, 200, self.metrics.render(self.engine), "text/plain; version=0.0.4")
+            elif method == "POST" and path in ("/v1/chat/completions", "/v1/completions"):
+                if not self.ready:
+                    await self.reply(writer, 503, '{"error":"starting"}', "application/json")
+                else:
+                    await self.completion(reader, writer, path, json.loads(body or b"{}"))
+            else:
+                await self.reply(writer, 404, "not found\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    async def reply(self, w, code, text, ctype="text/plain"):
+        data = text.encode()
+        w.write(f"HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
+        await w.drain()
+
+    async def completion(self, reader, writer, path, req):
+        chat = path.endswith("chat/completions")
+        text = "".join(m.get("content", "") for m in req.get("messages", [])) if chat else str(req.get("prompt", ""))
+        max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 16)
+        tokens = tokenize(text)
+        bs = self.params.block_size
+        if -(-(len(tokens) + max_tokens) // bs) > self.params.kv_blocks:
+            return await self.reply(writer, 400, '{"error":"request exceeds KV capacity"}', "application/json")
+        sid = "cmpl-" + uuid.uuid4().hex[:12]
+        q = self.streams[sid] = asyncio.Queue()
+        seq = self.engine.add(sid, tokens, max_tokens, self.now())
+        self.wake.set()
+        gone = asyncio.create_task(reader.read(1))   # EOF => client disconnected
+        stream = bool(req.get("stream"))
+        try:
+            if stream:
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            n = 0
+            while n < max_tokens:
+                get = asyncio.ensure_future(q.get())
+                await asyncio.wait({get, gone}, return_when=asyncio.FIRST_COMPLETED)
+                if gone.done() and not get.done():
+                    get.cancel()
+                    raise ConnectionError("client disconnected")
+                ev = get.result()
+                n = ev.token_index
+                if stream:
+                    await self.chunk(writer, self.sse(sid, chat, " tok", ev.done))
+            if stream:
+                await self.chunk(writer, "data: [DONE]\n\n")
+                writer.write(b"0\r\n\r\n")
+                await writer.drain()
+            else:
+                body = json.dumps(self.full(sid, chat, n, len(tokens)))
+                await self.reply(writer, 200, body, "application/json")
+        except ConnectionError:
+            pass
+        finally:
+            gone.cancel()
+            if seq.finished is None:
+                self.engine.abort(seq)
+            self.streams.pop(sid, None)
+            self.wake.set()
+
+    async def chunk(self, w, s):
+        b = s.encode()
+        w.write(f"{len(b):x}\r\n".encode() + b + b"\r\n")
+        await w.drain()
+
+    def sse(self, sid, chat, tok, done):
+        delta = {"delta": {"content": tok}} if chat else {"text": tok}
+        obj = {"id": sid, "object": "chat.completion.chunk" if chat else "text_completion", "model": MODEL,
+               "choices": [{"index": 0, **delta, "finish_reason": "length" if done else None}]}
+        return f"data: {json.dumps(obj)}\n\n"
+
+    def full(self, sid, chat, n, pt):
+        c = {"index": 0, "finish_reason": "length"}
+        c.update({"message": {"role": "assistant", "content": " tok" * n}} if chat else {"text": " tok" * n})
+        return {"id": sid, "object": "chat.completion" if chat else "text_completion", "model": MODEL, "choices": [c],
+                "usage": {"prompt_tokens": pt, "completion_tokens": n, "total_tokens": pt + n}}
+
+
+async def serve(params, startup_s, host="127.0.0.1", port=8000):
+    s = Server(params, startup_s)
+    driver = asyncio.create_task(s.drive())
+    srv = await asyncio.start_server(s.handle, host, port)
+    return s, srv, driver
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--calibration", default=str(CAL))
+    ap.add_argument("--startup-s", type=float, help="override; default samples calibration startup_s")
+    ap.add_argument("--seed", type=int)
+    a = ap.parse_args()
+    params, startups = load_params(a.calibration)
+    startup = a.startup_s if a.startup_s is not None else random.Random(a.seed).choice(startups)
+
+    async def run():
+        _, srv, _ = await serve(params, startup, a.host, a.port)
+        print(f"emulator on {a.host}:{a.port}, ready in {startup}s", flush=True)
+        await srv.serve_forever()
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()
