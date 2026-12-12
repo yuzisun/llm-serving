@@ -80,6 +80,12 @@ class Server:
                 await self.reply(writer, 200 if self.ready else 503, "ready\n" if self.ready else "starting\n")
             elif method == "GET" and path == "/metrics":
                 await self.reply(writer, 200, self.metrics.render(self.engine), "text/plain; version=0.0.4")
+            elif method == "POST" and path == "/admin/reset":
+                if self.engine.has_work:
+                    await self.reply(writer, 409, '{"error":"requests in flight"}', "application/json")
+                else:   # fresh cache and counters, e.g. between benchmark arms
+                    self.engine, self.metrics = Engine(self.params), Metrics(MODEL)
+                    await self.reply(writer, 200, '{"reset":true}', "application/json")
             elif method == "POST" and path in ("/v1/chat/completions", "/v1/completions"):
                 if not self.ready:
                     await self.reply(writer, 503, '{"error":"starting"}', "application/json")

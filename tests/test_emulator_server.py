@@ -145,3 +145,21 @@ def test_chunked_request_body_is_accepted():
         raw = await asyncio.wait_for(r.read(), 5)
         assert json.loads(raw.partition(b"\r\n\r\n")[2])["usage"]["completion_tokens"] == 2
     run(t)
+
+
+def test_admin_reset_clears_cache_and_counters_but_refuses_when_busy():
+    async def t(s, port):
+        for _ in range(2):
+            r, w = await http(port, "POST", "/v1/completions", {"prompt": "z" * 400, "max_tokens": 2})
+            await r.read()
+        assert s.engine.prefix_hits > 0 and s.metrics.success == 2
+        r, w = await http(port, "POST", "/admin/reset")
+        assert b" 200 " in (await r.read()).split(b"\r\n")[0]
+        assert s.engine.prefix_hits == 0 and s.metrics.success == 0 and not s.engine.cache
+        r, w = await http(port, "POST", "/v1/completions", {"prompt": "q" * 200, "max_tokens": 2000, "stream": True})
+        await r.readuntil(b"\r\n\r\n")
+        await asyncio.sleep(0.05)
+        r2, w2 = await http(port, "POST", "/admin/reset")
+        assert b" 409 " in (await r2.read()).split(b"\r\n")[0]
+        w.close()
+    run(t)
