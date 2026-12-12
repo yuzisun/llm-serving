@@ -76,3 +76,27 @@ The real plugin: `Filter` (membership sync from `Handle.PodList`, route, acquire
 - The stock `utilization-detector` filter also drops endpoints whose metrics are missing or older than 200 ms, and **fails open** (returns every endpoint) if it would drop all of them. Our plugin therefore sees a stale endpoint as "not a candidate" and spills around it, but never sees an empty candidate set from it.
 - If every candidate is at its cap while the slack sits on filtered-out endpoints, the plugin falls back to the least-loaded candidate (`Stats.Overflow`) rather than failing the request.
 - Reservations are keyed by `RequestID`; a gateway or EPP retry that reuses the id keeps the same node (acquire is idempotent). Whether a retry should instead pick another node is a decision for the retry owner.
+
+## Lifecycle gate against the real EPP (`epp-plugin/lifecycle`)
+
+`go test ./lifecycle/` runs the real EPP in-process (`runner.Run`, file discovery over 4 endpoints, the real ext_proc gRPC server, our `bounded-load-ch` plugin) and drives it with a client that plays Envoy: request headers + body, then response headers and body chunks, then stream end or teardown. It reads the plugin's load directly. This is gate item 3, minus a real gateway.
+
+| Path | What the EPP did | Result |
+|---|---|---|
+| Normal stream | `PreRequest` ran (every scheduled request was committed); first-token and mid-stream chunks did not release; the final chunk released via `ResponseBody(EndOfStream)`, cause `natural` | load back to baseline |
+| Client cancel mid-stream | framework **synthesized** `ResponseBody(EndOfStream)` with cause `client-disconnect` | released |
+| Abort after pick, before any response | same: `client-disconnect` end-of-stream | released |
+| Upstream 503, then stream close | `ResponseBody(EndOfStream)` with cause `error` | released |
+| Headers-only response (end_of_stream on headers), then stream close | released on stream close | released |
+| Duplicate final chunk | no double release, a neighbouring request stays counted | ok |
+| 24 concurrent streams, mixed normal / cancel / 503 / abort | `acquired == committed == released`, no commit mismatches | net zero load |
+| Cancel before the body completes; request rejected by the framework (400) | plugin never saw it | nothing reserved |
+| Stream left open past `tentativeTTL` | committed reservations have no timer | still held; released on teardown |
+
+Mechanism, as observed in v1.1.0: every path above released through `ResponseBody` with `EndOfStream`; the cause tells the reason. **`RequestAbandoned` never fired** in any scenario I could construct, so its trigger is unknown and I do not rely on it. The uncommitted-reservation sweeper covers a request that dies between `Filter` and `PreRequest` (unit tested, not reachable through ext_proc here).
+
+### Still not proven
+- **Real gateway behaviour.** The 503 and headers-only cases release only because the stream is closed afterwards. That assumes Envoy ends the ext_proc stream on every termination, including deadline expiry and an upstream reset mid-stream, and that the ext_proc processing mode delivers response headers and body to the EPP. Needs a gateway test (Envoy Gateway or GKE Gateway) with timeouts configured; a stream the gateway never closes keeps its reservation.
+- **EPP restart.** State is in memory. A restart drops every reservation along with the ext_proc streams that held them; behaviour of requests in flight at that moment depends on the gateway's failure mode. Not tested.
+- **Two EPP replicas.** Each holds its own loads; a stream stays on one replica, so cleanup reaches the owner, but that is a property of how the gateway balances ext_proc connections and is not tested.
+- **Retries.** If the gateway or EPP retries with the same request id, acquire is idempotent and keeps the same node.
