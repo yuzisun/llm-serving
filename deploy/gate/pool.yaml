@@ -1,0 +1,26 @@
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata: {name: emu-pool, namespace: default}
+spec:
+  targetPorts: [{number: 8000}]
+  appProtocol: http
+  selector: {matchLabels: {app: vllm-emulator}}
+  endpointPickerRef: {name: epp, port: {number: 9002}, failureMode: FailOpen}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: emu-route, namespace: default}
+spec:
+  parentRefs: [{name: llm-gateway}]
+  rules:
+  - matches: [{path: {type: PathPrefix, value: /}}]
+    backendRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: emu-pool}]
+---
+# Envoy's default 15s route timeout silently truncates long streamed generations (HTTP 200, cut mid-stream).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata: {name: emu-route-timeouts, namespace: default}
+spec:
+  targetRefs: [{group: gateway.networking.k8s.io, kind: HTTPRoute, name: emu-route}]
+  timeout:
+    http: {requestTimeout: 600s}

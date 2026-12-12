@@ -1,0 +1,89 @@
+# Custom EPP (llm-d-router framework + this repo's bounded-load-ch plugin) for pool emu-pool.
+# Adapted from llm-d-router v1.1.0 config/charts/llm-d-router-gateway (resource requests reduced).
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: epp, namespace: default}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: epp-config, namespace: default}
+data:
+  config.yaml: |
+    apiVersion: llm-d.ai/v1
+    kind: EndpointPickerConfig
+    plugins:
+    - type: bounded-load-ch
+      parameters: {vnodes: 100, loadFactor: 1.25, tentativeTTL: "10s"}
+    - type: max-score-picker
+    - type: metrics-data-source
+      parameters: {scheme: "http", path: "/metrics", insecureSkipVerify: true}
+    - type: core-metrics-extractor
+    schedulingProfiles:
+    - name: default
+      plugins:
+      - pluginRef: bounded-load-ch
+      - pluginRef: max-score-picker
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: epp-default-auth}
+rules:
+- {apiGroups: [authentication.k8s.io], resources: [tokenreviews], verbs: [create]}
+- {apiGroups: [authorization.k8s.io], resources: [subjectaccessreviews], verbs: [create]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: epp-default-auth}
+subjects: [{kind: ServiceAccount, name: epp, namespace: default}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: epp-default-auth}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: epp, namespace: default}
+rules:
+- {apiGroups: [llm-d.ai], resources: [inferenceobjectives, inferencemodelrewrites], verbs: [get, watch, list]}
+- {apiGroups: [inference.networking.k8s.io], resources: [inferencepools], verbs: [get, watch, list]}
+- {apiGroups: [""], resources: [pods], verbs: [get, watch, list]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: epp, namespace: default}
+subjects: [{kind: ServiceAccount, name: epp, namespace: default}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: epp}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: epp, namespace: default}
+spec:
+  selector: {app: epp}
+  ports:
+  - {name: grpc-ext-proc, port: 9002, protocol: TCP, appProtocol: kubernetes.io/h2c}
+  - {name: http-metrics, port: 9090, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: epp, namespace: default, labels: {app: epp}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: epp}}
+  template:
+    metadata: {labels: {app: epp}}
+    spec:
+      serviceAccountName: epp
+      terminationGracePeriodSeconds: 30
+      containers:
+      - name: epp
+        image: us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/llm-serving-epp:v0
+        args: [--pool-name, emu-pool, --pool-namespace, default, --pool-group, inference.networking.k8s.io,
+               --zap-encoder, json, --config-file, /config/config.yaml, --grpc-health-port, "9003", --tracing=false, --metrics-endpoint-auth=false]
+        ports: [{name: grpc, containerPort: 9002}, {name: grpc-health, containerPort: 9003}, {name: metrics, containerPort: 9090}]
+        env:
+        - {name: NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+        - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+        resources: {requests: {cpu: 500m, memory: 512Mi}, limits: {memory: 1Gi}}
+        startupProbe: {grpc: {port: 9003, service: liveness}, periodSeconds: 5, failureThreshold: 60, timeoutSeconds: 5}
+        livenessProbe: {grpc: {port: 9003, service: liveness}, periodSeconds: 10}
+        readinessProbe: {grpc: {port: 9003, service: readiness}, periodSeconds: 2}
+        volumeMounts: [{name: config, mountPath: /config}]
+      volumes: [{name: config, configMap: {name: epp-config}}]
