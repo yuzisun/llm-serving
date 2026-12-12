@@ -18,7 +18,7 @@ gateway_api:
   inference_extension_crds: v1.6.2
 gateway_impl:
   primary: {name: gke-gateway, version: "GKE-managed", status: unverified, note: "must pass the ext_proc/InferencePool/streaming gate"}
-  fallback: {name: envoy-gateway, version: v1.10.1, status: candidate}
+  fallback: {name: envoy-gateway, version: v1.10.1, status: deployed, note: "installed and routing HTTP; NO InferencePool support at this tag; bundled Gateway API CRDs v1.6.1; see platform/envoy-gateway/README.md"}
 autoscaling:
   keda: {version: v2.21.1, status: candidate}
 serving:
