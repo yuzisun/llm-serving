@@ -42,3 +42,11 @@ Decision for the real plugin: list the saturation detector explicitly **before**
 
 ## Lifecycle tests (`lifecycle/`)
 `go test ./lifecycle/` starts the real EPP in-process and drives it over ext_proc as Envoy would; see `docs/COMPATIBILITY.md` for the per-path table and what is still unproven (real gateway, EPP restart, two replicas). The package mutates `os.Args` and calls `runner.Run` once per test binary, so keep it a separate package.
+
+## Metrics
+`blch` registers a scrape-time collector on controller-runtime's registry (the EPP's metrics port): `router_acquire_total`,
+`router_spill_total`, `router_overflow_total`, `router_no_key_total`, `router_no_candidate_total`,
+`router_membership_fallback_total`, `router_committed_total`, `router_commit_mismatch_total`,
+`router_released_total{hook}`, `router_tentative_expired_total`, `router_end_of_stream_total{cause}`, and gauges
+`router_ring_nodes`, `router_cap`, `router_node_load{node}`, all labelled `plugin`. Not yet verified on a live EPP
+scrape, and `router_key_moves_total` from the plan is not implemented.
