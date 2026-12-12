@@ -1,0 +1,13 @@
+# L4 via flex-start: GKE queues the request and provisions when capacity is available.
+apiVersion: cloud.google.com/v1
+kind: ComputeClass
+metadata: {name: l4-flex-start}
+spec:
+  priorities:
+  - machineFamily: g2
+    gpu: {type: nvidia-l4, count: 1, driverVersion: default}
+    flexStart: {enabled: true}
+    maxRunDurationSeconds: 3600
+    location: {locationPolicy: ANY, zones: [us-east4-a, us-east4-c]}
+  nodePoolAutoCreation: {enabled: true}
+  whenUnsatisfiable: DoNotScaleUp
