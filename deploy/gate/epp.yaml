@@ -64,8 +64,8 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: {name: epp, namespace: default, labels: {app: epp}}
 spec:
-  replicas: 1
-  strategy: {type: Recreate}
+  replicas: 2
+  strategy: {type: RollingUpdate, rollingUpdate: {maxSurge: 0, maxUnavailable: 1}}
   selector: {matchLabels: {app: epp}}
   template:
     metadata: {labels: {app: epp}}
