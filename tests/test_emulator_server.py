@@ -130,3 +130,18 @@ def test_concurrent_requests_all_complete_and_queue_visible():
         assert res == [20] * 60
         assert s.metrics.queue.n == 60 and s.metrics.queue.sum > 0
     run(t)
+
+
+def test_chunked_request_body_is_accepted():
+    async def t(s, port):
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        body = json.dumps({"prompt": "hi there", "max_tokens": 2}).encode()
+        mid = len(body) // 2
+        w.write(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+        for part in (body[:mid], body[mid:]):
+            w.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+        w.write(b"0\r\n\r\n")
+        await w.drain()
+        raw = await asyncio.wait_for(r.read(), 5)
+        assert json.loads(raw.partition(b"\r\n\r\n")[2])["usage"]["completion_tokens"] == 2
+    run(t)

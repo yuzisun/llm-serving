@@ -18,7 +18,7 @@ spec:
          labelSelector: {matchLabels: {app: vllm-emulator}}}
       containers:
       - name: emulator
-        image: us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/vllm-emulator:v0
+        image: us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/vllm-emulator:v1
         ports: [{name: http, containerPort: 8000}]
         resources:
           requests: {cpu: "1", memory: 512Mi}

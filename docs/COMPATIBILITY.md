@@ -100,3 +100,37 @@ Mechanism, as observed in v1.1.0: every path above released through `ResponseBod
 - **EPP restart.** State is in memory. A restart drops every reservation along with the ext_proc streams that held them; behaviour of requests in flight at that moment depends on the gateway's failure mode. Not tested.
 - **Two EPP replicas.** Each holds its own loads; a stream stays on one replica, so cleanup reaches the owner, but that is a property of how the gateway balances ext_proc connections and is not tested.
 - **Retries.** If the gateway or EPP retries with the same request id, acquire is idempotent and keeps the same node.
+
+## Gate run on the cluster (Envoy AI Gateway v1.3.0 + Envoy Gateway v1.10.1, 2026-12-12)
+Path: client -> `llm-gateway` (Envoy) -> AI Gateway extension -> `InferencePool emu-pool` -> our EPP (`llm-serving-epp:v0`,
+llm-d-router v1.1.0 + `bounded-load-ch`) -> 4 emulator pods (`vllm-emulator:v1`). Manifests: `deploy/gate/`. One EPP replica.
+Emulated workers, not vLLM: this proves gateway/EPP/plugin behaviour, not model performance.
+
+**Proven through real Envoy**
+- Routing works end to end. 8 distinct prompts x 5 requests: every prompt stayed on one pod (8/8), 3 of 4 pods used, per-pod
+  prefix-cache hits rose on the serving pods.
+- Lifecycle accounting (plugin metrics scraped live from the EPP; first live check of PR #14's metrics):
+  - 20 normal requests: `end_of_stream{cause=natural}` +20, released +20, in-flight 0.
+  - 6 client cancels mid-stream: `cause=client-disconnect` +6, in-flight 0.
+  - Hard-killed pods mid-stream (`--grace-period=0 --force`): 5 of 8 streams truncated, all reservations released, in-flight 0.
+  - Envoy reports upstream resets and gateway timeouts to the plugin as `cause=client-disconnect`, so they cannot be told apart
+    from a client cancel. `RequestAbandoned` still never fired.
+- `tentative_expired_total` and `released_total{hook=abandoned}` stayed 0 in every run.
+
+**Findings**
+- **Envoy's default 15 s route timeout truncates long streams** (HTTP 200, cut mid-stream, ~1000 of 1500 chunks). Fixed with a
+  `BackendTrafficPolicy` (`requestTimeout: 600s`); afterwards 8/8 long streams completed. Any real deployment must set this
+  explicitly and choose it against the longest legitimate generation.
+- **Single EPP replica is an availability gap.** Force-killing it during a 45 s probe: 15 of 94 requests returned 500 over ~10 s;
+  ~5 more succeeded with no EPP involvement (`failureMode: FailOpen` lets Envoy route without a pick, so no hash affinity and
+  no load accounting). A graceful `kubectl delete` showed no errors (old pod kept serving during shutdown); in-flight streams
+  survived both restarts.
+- The EPP metrics endpoint needs `--metrics-endpoint-auth=false` to be scraped without a token (also what GMP needs).
+- Emulator bug found by this run: it rejected chunked request bodies (Envoy sends them after the EPP rewrites the body). Fixed.
+- `InferenceObjective`/`InferenceModelRewrite` CRDs (`llm-d.ai`) are not in the GIE manifests; vendored in `platform/llm-d-router-crds/`.
+
+**Still not proven**
+- Two EPP replicas (leader election / how Envoy balances ext_proc streams / split load counters), and EPP behaviour under
+  load-factor spill (these runs never exceeded the cap; `spill`/`overflow` stayed 0).
+- Gateway timeouts shorter than generation time with the policy in place (only the 15 s default was exercised).
+- Real vLLM workers (L4 not yet acquired).

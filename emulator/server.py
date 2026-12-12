@@ -10,6 +10,7 @@ import json
 import pathlib
 import random
 import time
+import traceback
 import uuid
 
 from .metrics import Metrics
@@ -71,7 +72,7 @@ class Server:
             while (h := await reader.readline()) not in (b"\r\n", b"\n", b""):
                 k, _, v = h.decode().partition(":")
                 headers[k.strip().lower()] = v.strip()
-            body = await reader.readexactly(int(headers.get("content-length", 0)))
+            body = await self.read_body(reader, headers)
             path = path.split("?")[0]
             if method == "GET" and path == "/health":
                 await self.reply(writer, 200, "ok\n")
@@ -88,8 +89,28 @@ class Server:
                 await self.reply(writer, 404, "not found\n")
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
+        except Exception:
+            traceback.print_exc()   # never swallow a handler bug silently
+            try:
+                await self.reply(writer, 500, '{"error":"internal"}', "application/json")
+            except ConnectionError:
+                pass
         finally:
             writer.close()
+
+    async def read_body(self, reader, headers):
+        """Content-Length or chunked request body (Envoy sends chunked when the EPP rewrites it)."""
+        if "chunked" in headers.get("transfer-encoding", "").lower():
+            body = b""
+            while True:
+                size = int((await reader.readline()).split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    while (await reader.readline()) not in (b"\r\n", b"\n", b""):
+                        pass       # trailers
+                    return body
+                body += await reader.readexactly(size)
+                await reader.readexactly(2)
+        return await reader.readexactly(int(headers.get("content-length", 0)))
 
     async def reply(self, w, code, text, ctype="text/plain"):
         data = text.encode()
