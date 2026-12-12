@@ -19,6 +19,9 @@ import (
 // ErrNoNodes is returned when routing against an empty ring.
 var ErrNoNodes = errors.New("ring: no nodes")
 
+// ErrNoEligible is returned when the eligibility predicate rejects every node.
+var ErrNoEligible = errors.New("ring: no eligible node")
+
 type entry struct {
 	pos  uint64
 	node string
@@ -168,32 +171,59 @@ func (r *Router) Capacity() int {
 
 // Acquire places the request and returns its node. The same id is idempotent.
 func (r *Router) Acquire(id, key string) (string, error) {
+	node, _, err := r.AcquireEligible(id, key, nil)
+	return node, err
+}
+
+// AcquireEligible is Acquire restricted to nodes for which eligible returns true (nil means
+// every node). Ineligible nodes still count toward membership, N and active, so the cap does
+// not change; the clockwise walk just skips them.
+//
+// If every eligible node is already at its cap (possible only when the slack sits on
+// ineligible nodes), the least-loaded eligible node is used and overflow is true. If no node is
+// eligible at all, it returns ErrNoEligible and reserves nothing.
+func (r *Router) AcquireEligible(id, key string, eligible func(node string) bool) (node string, overflow bool, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if a, ok := r.assigned[id]; ok {
-		return a.node, nil
+		return a.node, false, nil
 	}
 	if len(r.ring) == 0 {
-		return "", ErrNoNodes
+		return "", false, ErrNoNodes
 	}
+	ok := func(n string) bool { return eligible == nil || eligible(n) }
 	start := r.start(key)
 	if r.loadFactor == 0 {
-		return r.place(id, r.ring[start].node), nil
+		for step := 0; step < len(r.ring); step++ {
+			if n := r.ring[(start+step)%len(r.ring)].node; ok(n) {
+				return r.place(id, n), false, nil
+			}
+		}
+		return "", false, ErrNoEligible
 	}
 	cap := r.capacityLocked()
 	seen := make(map[string]struct{}, len(r.weights))
+	best, bestLoad := "", math.MaxInt
 	for step := 0; step < len(r.ring); step++ {
-		node := r.ring[(start+step)%len(r.ring)].node
-		if _, dup := seen[node]; dup {
+		n := r.ring[(start+step)%len(r.ring)].node
+		if _, dup := seen[n]; dup {
 			continue
 		}
-		seen[node] = struct{}{}
-		if r.load[node] < cap {
-			return r.place(id, node), nil
+		seen[n] = struct{}{}
+		if !ok(n) {
+			continue
+		}
+		if r.load[n] < cap {
+			return r.place(id, n), false, nil
+		}
+		if r.load[n] < bestLoad {
+			best, bestLoad = n, r.load[n]
 		}
 	}
-	// Unreachable: total load < N*cap, so some node is below cap.
-	return "", errors.New("ring: no node under capacity")
+	if best == "" {
+		return "", false, ErrNoEligible
+	}
+	return r.place(id, best), true, nil
 }
 
 // Release ends a request. It reports whether the id was known; a node that was removed (or

@@ -55,3 +55,24 @@ Decision for the real plugin: list the saturation detector explicitly **before**
 ### Other notes
 - The loader also injects flow-control policies, request parsers and a metrics data source. They are registered by the runner at startup; the tests copy the needed registrations from v1.1.0 `runner.go` (`epp-plugin/stock_test.go`), which must be re-checked on every version bump.
 
+
+## `bounded-load-ch` plugin (`epp-plugin/blch`)
+
+The real plugin: `Filter` (membership sync from `Handle.PodList`, route, acquire among the candidates, return exactly one endpoint), `PreRequest` (commit), `ResponseBody` on `EndOfStream` (release), `RequestAbandoned` (release). Recommended profile: `[utilization-detector, bounded-load-ch, max-score-picker]`.
+
+| Behaviour | Evidence |
+|---|---|
+| Membership is the pool (`PodList`), not the candidates: a saturated endpoint dropped by the stock filter stays in the ring, its key spills and returns home, nothing churns | `TestMembershipComesFromPoolNotCandidates`, `TestEndToEndThroughFrameworkScheduler` (real loader + scheduler + stock `utilization-detector`) |
+| Only the removed endpoint's keys move when the pool shrinks | `TestPoolChangeMovesOnlyTheRemovedEndpointsKeys` |
+| Release exactly once for natural end, client disconnect, error, eviction; first-token and mid-stream chunks do not release; duplicate EOS and late abandon are no-ops | `TestLifecycleReleasesOnEveryTerminationPath` (hooks called directly) |
+| Reservation made in `Filter` is tentative until `PreRequest`; uncommitted ones expire after `tentativeTTL`, committed ones never time out | `TestSweepReleasesOnlyUncommittedReservations` |
+| Fail-open: no key, or no routable candidate, returns the candidates unchanged and reserves nothing | `TestFailOpenWithoutKeyOrRoutableCandidate` |
+| 16 goroutines of full lifecycle leave zero load, acquired == released | `TestConcurrentLifecycleLeavesZeroLoad` (`-race`) |
+
+**Still not proven (gate item 3):** the tests call the hooks directly. They do not show that the framework dispatches `PreRequest`, `ResponseBody(EndOfStream)` and `RequestAbandoned` on real stream paths (connect failure, 503, abort before dispatch, mid-stream reset, client cancel, deadline, EPP restart), nor that cleanup reaches the EPP process holding the reservation. That needs a running EPP behind a gateway.
+
+### More framework behaviour found while writing the tests
+- `scheduling.NewEndpoint` **copies** its metadata, metrics and attributes; the datastore instead hands out immutable snapshots (`NewEndpointFromSnapshot`). Tests must rebuild endpoints per request.
+- The stock `utilization-detector` filter also drops endpoints whose metrics are missing or older than 200 ms, and **fails open** (returns every endpoint) if it would drop all of them. Our plugin therefore sees a stale endpoint as "not a candidate" and spills around it, but never sees an empty candidate set from it.
+- If every candidate is at its cap while the slack sits on filtered-out endpoints, the plugin falls back to the least-loaded candidate (`Stats.Overflow`) rather than failing the request.
+- Reservations are keyed by `RequestID`; a gateway or EPP retry that reuses the id keeps the same node (acquire is idempotent). Whether a retry should instead pick another node is a decision for the retry owner.

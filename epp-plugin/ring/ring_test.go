@@ -261,3 +261,50 @@ func TestConcurrentMembershipChangesDoNotRace(t *testing.T) {
 	close(stop)
 	flapper.Wait()
 }
+
+func TestAcquireEligibleSkipsIneligibleNodesClockwise(t *testing.T) {
+	r := bounded(t, 1.25, "r1", "r2", "r3", "r4")
+	home, _ := r.Route("k1")
+	// Walk order with nothing excluded: the home, then whoever comes next.
+	first, _, _ := r.AcquireEligible("a", "k1", nil)
+	if first != home {
+		t.Fatalf("first = %s, home %s", first, home)
+	}
+	r.Release("a")
+	notHome := func(n string) bool { return n != home }
+	got, overflow, err := r.AcquireEligible("b", "k1", notHome)
+	if err != nil || overflow || got == home {
+		t.Fatalf("got %s overflow=%v err=%v (home %s)", got, overflow, err, home)
+	}
+}
+
+func TestAcquireEligibleOverflowsToLeastLoadedEligible(t *testing.T) {
+	r := bounded(t, 1.0, "r1", "r2")
+	// Put all the load on r1; r2 has the slack but is ineligible.
+	for i := 0; i < 6; i++ {
+		_, _, _ = r.AcquireEligible(fmt.Sprintf("x%d", i), "kk", func(n string) bool { return n == "r1" })
+	}
+	got, overflow, err := r.AcquireEligible("y", "kk", func(n string) bool { return n == "r1" })
+	if err != nil || got != "r1" || !overflow {
+		t.Fatalf("got %s overflow=%v err=%v", got, overflow, err)
+	}
+}
+
+func TestAcquireEligibleNothingEligible(t *testing.T) {
+	r := bounded(t, 1.25, "r1", "r2")
+	_, _, err := r.AcquireEligible("a", "k", func(string) bool { return false })
+	if err != ErrNoEligible {
+		t.Fatalf("err = %v", err)
+	}
+	if r.Load("r1")+r.Load("r2") != 0 {
+		t.Fatal("a rejected acquire must not reserve anything")
+	}
+	// The plain router honors the predicate too.
+	p := New(50)
+	p.AddNode("a", 1)
+	p.AddNode("b", 1)
+	got, _, err := p.AcquireEligible("z", "k", func(n string) bool { return n == "b" })
+	if err != nil || got != "b" {
+		t.Fatalf("plain: %s %v", got, err)
+	}
+}
