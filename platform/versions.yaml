@@ -19,6 +19,7 @@ gateway_api:
 gateway_impl:
   primary: {name: gke-gateway, version: "GKE-managed", status: unverified, note: "must pass the ext_proc/InferencePool/streaming gate"}
   fallback: {name: envoy-gateway, version: v1.10.1, status: candidate}
+  ai_gateway: {name: envoy-ai-gateway, version: v1.3.0, status: deployed, note: "InferencePool CRD/controller path live; EPP gate NOT yet run; see platform/ai-gateway/README.md"}
 autoscaling:
   keda: {version: v2.21.1, status: candidate}
 serving:
