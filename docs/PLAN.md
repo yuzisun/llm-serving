@@ -31,6 +31,7 @@ The repo `/Users/dsun20/github/llm-serving` holds only this plan. The goal is a 
 pyproject.toml, uv.lock, Makefile, README.md
 router/            ring.py (VirtualNodeRouter), bounded.py (BoundedLoadRouter), hashing.py
 sim/               workload.py, engine.py (discrete-event), report.py, sim1.py
+epp-plugin/        Go module: bounded-load CH plugin + custom EPP main + Dockerfile + testdata/ (parity vectors)
 emulator/          vllm_emulator.py (OpenAI streaming + vllm:* metrics + OTel), calibration.json, Dockerfile
 tests/             test_ring.py, test_bounded.py, test_sim.py, test_emulator.py
 deploy/            kustomize: base/ (LLMInferenceService, EPP config, KEDA, PDB),
@@ -112,7 +113,7 @@ docs/              PLAN.md, RESULTS.md (baseline + experiment reports), RUNBOOK.
 - **`deploy/overlays/emulated`:** the same LLMInferenceService/InferencePool shape with N emulator pods on CPU nodes, so the gateway, EPP, probes and KEDA see the same interfaces.
 - **Routing in the cluster:**
   - Baseline: the default EPP scorers, which are prefix-cache, queue and kv-utilization.
-  - Then a **bounded-load consistent-hash EPP plugin** in Go, implementing the Phase 1 algorithm. The key is the hash of the first N prompt tokens or an `x-prefix-key` header.
+  - Then a **bounded-load consistent-hash EPP plugin** in Go, implementing the Phase 1 algorithm. How it plugs into the KServe data path is described in "Integrating the router into the KServe data path" below.
   - The two are compared under the same load, on emulated replicas. The Python router is the reference implementation and the plugin is cross-checked against it on recorded traces.
 - **Autoscaling** with a KEDA ScaledObject on Prometheus:
   - metrics: `vllm:num_requests_waiting` per replica, with a guard on `vllm:kv_cache_usage_perc`
@@ -126,6 +127,71 @@ docs/              PLAN.md, RESULTS.md (baseline + experiment reports), RUNBOOK.
   - `preStop` drain: fail readiness, the EPP stops picking the pod, wait for in-flight streams up to `terminationGracePeriodSeconds`
   - the gateway retries only on connect failure or 503 before the first byte, never mid-stream
   - EPP runs with 2 replicas
+
+## Integrating the router into the KServe data path
+
+**Where the router sits.** An LLMInferenceService (llm-d based) serves traffic like this:
+
+```
+client → Gateway (Envoy, Gateway API) → HTTPRoute → InferencePool
+              │  ext_proc: request headers + body
+              ▼
+        Scheduler / EPP (endpoint picker)  ── scrapes vLLM /metrics, watches pod readiness
+              │  returns the chosen pod address in a header
+              ▼
+        Envoy forwards the request to that vLLM pod  → streams tokens back
+```
+
+The EPP is the only component that chooses a replica. It sees the request body, so it can read the prompt, and it has the live pod set and metrics. So the router is a **plugin inside a custom EPP image**, referenced from the LLMInferenceService `router.scheduler` section. Envoy's built-in ring-hash is not used: it would bypass the EPP, and it can't see the prompt or vLLM queue state.
+
+**How `BoundedLoadRouter` maps onto the EPP plugin framework** (Gateway API Inference Extension / llm-d scheduler):
+
+| Router call | EPP hook | Detail |
+|---|---|---|
+| `add_node(node, weight)` | endpoint added / pod turns Ready | Sync from the pod set the EPP datastore already tracks. `weight=1` for identical replicas. |
+| `remove_node(node)` | pod NotReady, Terminating, or deleted | Fires at the start of the `preStop` drain, so the ring stops sending new keys while in-flight streams finish. |
+| `route(key)` | inside the picker | The key's home pod. Kept so spill can be reported. |
+| `acquire(request_id, key)` | **Picker** (choose) + **PreRequest** (commit) | Candidates come from the earlier filters (health, saturation). The picker starts at `route(key)` and walks clockwise to the first candidate with `load < cap`. `request_id` is the Envoy/EPP request id. |
+| `release(request_id)` | **ResponseComplete** (and on stream error/cancel) | Fires when the response stream ends, not at first byte, so a request holds its load for its whole decode. A timeout reaper releases leaked ids. |
+| `load(node)` | in-memory counter per pod | Counts in-flight requests, running plus queued, as in the simulator. |
+
+**Request key.** In order of preference:
+1. the `x-prefix-key` header, if the client or an upstream filter sets it
+2. a hash of the first K characters of the system prompt and leading messages, or the first N tokens, read from the parsed body
+3. no key (empty or very short prompt): skip the hash path and fall back to the default queue/KV scorers
+
+**Composing with the default scorers.** The scheduling profile is `filters (health, KV-saturation guard) → bounded-load picker`. The clockwise walk only considers pods that survived the filters, so an overloaded or unhealthy home pod spills the same way as one over its cap. A weighted-scorer variant (hash affinity score blended with the queue and KV scorers) is the E5 comparison arm.
+
+**Illustrative config** (exact `apiVersion`, plugin type names, and fields follow the pinned EPP version, verified against the installed CRD once kubectl works):
+```yaml
+apiVersion: inference.networking.x-k8s.io/v1alpha1
+kind: EndpointPickerConfig
+plugins:
+- {type: kv-saturation-filter, name: sat}
+- type: bounded-load-ch
+  name: blch
+  parameters: {vnodes: 100, loadFactor: 1.25, keyHeader: x-prefix-key, keyFromPromptChars: 512, releaseTimeout: 10m}
+schedulingProfiles:
+- name: default
+  plugins: [{pluginRef: sat}, {pluginRef: blch}]
+```
+
+**Wiring it into the LLMInferenceService:**
+1. Build `epp-plugin/`: the upstream EPP `main` with `plugins.Register("bounded-load-ch", ...)`, packaged as an image in Artifact Registry.
+2. Set `spec.router.scheduler.template` to the custom image, and mount the config above as a ConfigMap passed via the EPP `--config-file` flag. The `scheduler` field names are confirmed with `kubectl explain llminferenceservice.spec.router.scheduler` after Phase 0.
+3. Keep the rest of the LLMInferenceService (`model`, `replicas`, `template`, gateway and route refs) identical between the default-EPP arm and the bounded-load arm, so only the scheduler image/config differs.
+4. EPP runs with 2 replicas, each with its own in-memory load counters. See the open points below.
+
+**Design points to get right:**
+- **Hash parity.** Go uses `blake2b` (8-byte digest, via `golang.org/x/crypto/blake2b`), the same as the Python `hash64`, so a key lands on the same vnode in both. Shared test vectors (`epp-plugin/testdata/hash_vectors.json`) pin this.
+- **Stable node identity.** Using the pod name as the node id means a replaced pod gets a new id, so its keys scatter to other pods. A stable replica identity (a StatefulSet-style ordinal, or an EPP-assigned slot id that a replacement pod inherits) would send the keys back to the same position, with a cold cache and no effect on the other pods. Whether the LLMInferenceService workload supports that is checked in Phase 2. If not, the pod-name approach is used and the extra key movement is measured in E1.
+- **Two EPP replicas.** Ring placement is deterministic, so both agree on every key's home. The load counters only see each EPP's own share of traffic, so the `cap` is approximate. Mitigation: blend the vLLM-scraped `num_requests_running + waiting` into the load, with a measured staleness bound. E5 compares local-count and scraped-load variants.
+- **Fail-open.** If the plugin errors, has an empty ring, or the key is missing, the EPP falls back to the default scorers rather than failing the request.
+- **Observability.** The plugin exports `router_spill_total`, `router_home_hit_total`, `router_node_load`, `router_cap`, `router_ring_nodes`, and `router_key_moves_total` (keys whose home changed on a membership event). It adds an OTel span attribute for the chosen pod, the home pod, and whether the request spilled.
+
+**Testing the plugin:**
+- Go unit tests mirror `tests/` (cap, clockwise walk, release after removal).
+- **Trace parity:** the EPP logs `(event, request_id, key, node)` for membership, acquire and release. A script replays that log through the Python `BoundedLoadRouter` and asserts identical node choices. The same replay runs against `sim1` traces.
 
 ## Phase 3: Rollouts with no spare GPUs
 - Rolling update with `maxSurge: 0, maxUnavailable: 1`. Capacity drops to N-1 during the rollout, never below. On the single real replica this is a full outage by definition, and it is measured as such (recovery time = pod restart + model load + warmup).
@@ -176,6 +242,7 @@ docs/              PLAN.md, RESULTS.md (baseline + experiment reports), RUNBOOK.
 
 ## Verification
 - `uv run pytest`: router invariants, sim conservation, emulator API/metrics shape.
+- `go test ./epp-plugin/...` and the trace-parity replay (Go plugin log vs. Python reference): identical placements.
 - `uv run python -m sim.sim1`: prints the per-replica table and goodput. The same seed must give identical output.
 - Cluster:
   - `make guard` checks the context
