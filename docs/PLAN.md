@@ -132,14 +132,69 @@ docs/              PLAN.md, RESULTS.md (baseline + experiment reports), RUNBOOK.
 
 **Where the router sits.** An LLMInferenceService (llm-d based) serves traffic like this:
 
+```mermaid
+flowchart LR
+    C["Client / loadgen<br/>(traceparent, x-prefix-key)"]
+
+    subgraph KS["KServe LLMInferenceService  (namespace: llm)"]
+        direction LR
+        GW["Gateway (Envoy)<br/>Gateway API"]
+        RT["HTTPRoute"]
+        IP["InferencePool<br/>(selects vLLM pods)"]
+
+        subgraph EPP["Scheduler = custom EPP  (2 replicas)"]
+            direction TB
+            F["Filters<br/>health, KV-saturation"]
+            BL["bounded-load-ch plugin<br/>ring + per-pod load<br/>route / acquire / release"]
+            F --> BL
+        end
+
+        subgraph W["Workload: vLLM pods (prefix caching on)"]
+            direction TB
+            P1["pod A<br/>slots + KV cache"]
+            P2["pod B<br/>slots + KV cache"]
+            P3["pod C<br/>slots + KV cache"]
+        end
+    end
+
+    OBS["Prometheus (GMP) / OTel → Cloud Trace"]
+
+    C -->|"1. HTTPS request"| GW
+    GW --> RT --> IP
+    GW <-->|"2. ext_proc: headers + body"| EPP
+    EPP -->|"3. chosen pod in header"| GW
+    GW -->|"4. proxy + stream tokens"| P1
+    P1 -.->|"5. response end → release"| EPP
+    W -.->|"/metrics scrape<br/>queue, KV usage"| EPP
+    IP -.->|"pod Ready / NotReady →<br/>add_node / remove_node"| BL
+    W -.->|"vllm:* metrics, spans"| OBS
+    EPP -.->|"router_* metrics, spans"| OBS
+    GW -.->|"upstream timings, spans"| OBS
 ```
-client → Gateway (Envoy, Gateway API) → HTTPRoute → InferencePool
-              │  ext_proc: request headers + body
-              ▼
-        Scheduler / EPP (endpoint picker)  ── scrapes vLLM /metrics, watches pod readiness
-              │  returns the chosen pod address in a header
-              ▼
-        Envoy forwards the request to that vLLM pod  → streams tokens back
+
+Lifecycle of one request, showing when `acquire` and `release` fire:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant G as Gateway (Envoy)
+    participant E as EPP + bounded-load-ch
+    participant V as vLLM pod (chosen)
+
+    C->>G: POST /v1/chat/completions (stream)
+    G->>E: ext_proc: headers + body
+    E->>E: key = x-prefix-key or hash(prompt prefix)
+    E->>E: filters, then route(key) → home pod
+    E->>E: acquire(request_id, key): walk clockwise to first pod with load below cap
+    E-->>G: target pod (home, or spill)
+    G->>V: forward request
+    V-->>G: stream tokens (TTFT, TPOT)
+    G-->>C: stream tokens
+    V-->>G: end of stream
+    G->>E: ext_proc: response complete
+    E->>E: release(request_id): load(pod) -= 1
+    Note over E,V: Pod NotReady / Terminating triggers remove_node.<br/>In-flight requests on it still finish and release safely.
 ```
 
 The EPP is the only component that chooses a replica. It sees the request body, so it can read the prompt, and it has the live pod set and metrics. So the router is a **plugin inside a custom EPP image**, referenced from the LLMInferenceService `router.scheduler` section. Envoy's built-in ring-hash is not used: it would bypass the EPP, and it can't see the prompt or vLLM queue state.
