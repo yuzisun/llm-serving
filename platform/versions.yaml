@@ -1,0 +1,28 @@
+# Candidate pins, looked up 2026-12-12 from upstream release listings.
+# status: candidate = chosen, not yet deployed/validated here; verified = exercised in this repo.
+toolchain:
+  go: {version: "1.27.4", status: verified, note: "installed locally; llm-d-router v1.1.0 go.mod requires 1.27.4"}
+  python: {version: "3.12", status: verified}
+epp_framework:
+  repo: github.com/llm-d/llm-d-router
+  version: v1.1.0            # released 2026-12-04
+  status: candidate
+  config_apiVersion: llm-d.ai/v1   # from upstream docs/plugins-vs-builtins.md at v1.1.0
+  go_deps_at_tag:            # from its go.mod; keep our module aligned with these
+    gateway-api-inference-extension: v1.6.2
+    gateway-api: v1.6.3
+    controller-runtime: v0.25.3
+    k8s.io/client-go: v0.37.3
+gateway_api:
+  crds: v1.6.3               # match the EPP framework's dependency (latest is v1.7.0, not chosen)
+  inference_extension_crds: v1.6.2
+gateway_impl:
+  primary: {name: gke-gateway, version: "GKE-managed", status: unverified, note: "must pass the ext_proc/InferencePool/streaming gate"}
+  fallback: {name: envoy-gateway, version: v1.10.1, status: candidate}
+autoscaling:
+  keda: {version: v2.21.1, status: candidate}
+serving:
+  vllm: {version: v0.35.0, status: candidate, note: "L4/FP8 kernel compatibility and memory fit NOT yet validated"}
+  kserve: {version: v0.21.0, status: candidate, note: "custom scheduler image/config support NOT yet verified; optional"}
+platform:
+  cert_manager: {version: v1.21.3, status: candidate}
