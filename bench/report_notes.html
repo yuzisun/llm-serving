@@ -4,32 +4,33 @@ calibration. The results show how the gateway, endpoint picker and routing polic
 performance numbers. Because of that, results are checked across a range of the main cost constant (prompt-processing cost per token,
 ×0.5 to ×2) and across ring layouts.</p></section>
 
-<section class="card"><h2 style="margin-top:0">What we found (updated 2026-12-12)</h2>
+<section class="card"><h2 style="margin-top:0">What we found (updated 2026-12-13)</h2>
 <ol style="margin:0;padding-left:20px">
-<li><b>Cache affinity is most of the game.</b> At 20 req/s, random placement collapses to 3% goodput; affinity-aware routers average 79–100%.</li>
-<li><b>The llm-d default scorers lead when one endpoint-picker replica handles the traffic: 99–100%</b> at prompt cost ×1, on every layout.
-When Envoy splits traffic across the two replicas they collapse (47.7–83%): their popular keys get spread over almost every pod. That
-split is not fully explained yet; a per-replica prefix map alone predicts far less damage.</li>
-<li><b>The consistent-hash ring's result depends on the pod layout.</b> Pod names decide which keys share a pod. On 4 cluster layouts the
-unbounded ring scored 90.6–98.7%; across 200 simulated layouts, 37–99.5% (median 91.4%). It collapses when the hot key's pod also attracts other
-popular keys.</li>
-<li><b>Bounding the load matters once layouts vary.</b> The first runs (one layout) suggested it didn't help. Across 200 layouts, ×2.0 lifts the
-mean from 85.7% to 93.3% and the 10th percentile from 66% to 88%. Hot-key copies (α=3 with ×2.0) push the worst layout from 63% to 79%,
-mean 94.3%.</li>
-<li><b>A fixed request rate only separates routers near capacity.</b> At prompt cost ×0.5 every router passes at 20 req/s; at ×2 every router
-is overloaded. Fair comparisons across cost settings need capacity at the SLO for each setting, which is next.</li>
-<li><b>The remaining gap to the default (~5 points) is not about the hot key:</b> the ring places every key by hash regardless of load, while the
-default puts a new key on the least-loaded pod and then sticks to it. Load-aware placement for the ring is the next thing to try.</li>
+<li><b>KV-cache events are the biggest improvement.</b> When the pods publish which prompt blocks they hold, every endpoint-picker
+replica routes on the same cache state. On the cluster at 24 req/s, with traffic split across the two replicas, the llm-d default
+scores 5–8% goodput and llm-d's precise prefix scorer (which reads those events) 98–99%.</li>
+<li><b>Our router does not beat llm-d's precise scorer.</b> Our KV-sticky scorer reads the same events and scores 93–98% at 24 req/s,
+about 3 points behind (2 runs per cell, so suggestive). Recommendation: use llm-d's precise prefix cache; our plugins stay as baselines.</li>
+<li><b>Why the default collapses:</b> each replica keeps its own record of past picks, so when traffic splits, popular prompts end up
+cached on several pods and the hit rate falls. Any policy with a per-replica table does this; a deterministic ring doesn't, but it
+places keys without looking at load.</li>
+<li><b>The default's edge with one active replica is load-aware first placement plus stickiness</b> (new prompt to the least-loaded pod,
+then stay). Under load the winners also keep the hot prompt on one pod: its requests are cheap cache hits.</li>
+<li><b>For the hash ring, bounding the load matters once pod layouts vary</b> (mean 85.7% → 93.3% across 200 layouts); hot-key copies
+trim the worst case. It still trails the default by ~5 points.</li>
+<li><b>Compare routers by capacity at the SLO, not at one rate.</b> At prompt cost ×0.5 every router passes at 20 req/s; at ×2 every
+router fails.</li>
 </ol>
-<p class="sub" style="margin:10px 0 0">Plan and details: <code>docs/GOODPUT-PLAN.md</code>. Simulator: <code>sim/emusim.py</code>, validated against
-72 cluster runs (below).</p></section>
+<p class="sub" style="margin:10px 0 0">Plan and details: <code>docs/GOODPUT-PLAN.md</code>. Simulator: <code>sim/emusim.py</code>.
+The step-by-step history is below.</p></section>
 
 <section class="card"><h2 style="margin-top:0">Method</h2>
 <figure style="margin:4px 0 14px"><svg viewBox="0 0 900 330" role="img" aria-labelledby="dp-t dp-d">
 <title id="dp-t">Benchmark data path</title>
 <desc id="dp-d">The load generator sends streaming requests to the Envoy AI Gateway. For each request the gateway asks the endpoint picker
 (2 replicas of llm-d-router with this repo's bounded-load-ch plugin) which pod to use, over ext_proc. The gateway forwards the request to the
-chosen emulator pod, which streams tokens back. The endpoint picker scrapes queue and KV-cache metrics from the pods.</desc>
+chosen emulator pod, which streams tokens back. The endpoint picker scrapes queue and KV-cache metrics from the pods, and subscribes to
+their KV-cache events (which prompt blocks each pod holds).</desc>
 <defs><marker id="dp-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
 <path d="M0,0L10,5L0,10z" style="fill:var(--ink2)"/></marker></defs>
 <style>.dp-box{fill:var(--surface);stroke:var(--axis);stroke-width:1.5}.dp-key{stroke:var(--s1);stroke-width:2}
@@ -49,7 +50,7 @@ chosen emulator pod, which streams tokens back. The endpoint picker scrapes queu
 <rect class="dp-box dp-key" x="236" y="222" width="238" height="96" rx="8"/>
 <text class="ttl" x="355" y="248" text-anchor="middle">Endpoint picker (EPP) ×2</text>
 <text class="t2 dp-sm" x="355" y="266" text-anchor="middle">llm-d-router v1.1.0 framework</text>
-<text class="t2 dp-sm" x="355" y="281" text-anchor="middle">+ this repo's bounded-load-ch plugin</text>
+<text class="t2 dp-sm" x="355" y="281" text-anchor="middle">+ this repo's plugins (ring, KV-sticky)</text>
 <text class="t2 dp-sm" x="355" y="296" text-anchor="middle">router under test = config file</text>
 <!-- pods -->
 <g><rect class="dp-box" x="640" y="20" width="200" height="40" rx="7"/><text x="740" y="45" text-anchor="middle">emulator pod 1</text></g>
@@ -57,7 +58,8 @@ chosen emulator pod, which streams tokens back. The endpoint picker scrapes queu
 <g><rect class="dp-box" x="640" y="124" width="200" height="40" rx="7"/><text x="740" y="149" text-anchor="middle">emulator pod 3</text></g>
 <g><rect class="dp-box" x="640" y="176" width="200" height="40" rx="7"/><text x="740" y="201" text-anchor="middle">emulator pod 4</text></g>
 <text class="t2 dp-sm" x="740" y="236" text-anchor="middle">vLLM-compatible API + metrics,</text>
-<text class="t2 dp-sm" x="740" y="251" text-anchor="middle">prefix cache, placeholder timings</text>
+<text class="t2 dp-sm" x="740" y="251" text-anchor="middle">prefix cache, KV events (ZMQ),</text>
+<text class="t2 dp-sm" x="740" y="266" text-anchor="middle">placeholder timings</text>
 <!-- arrows -->
 <path class="dp-ln" d="M170,100H248" marker-end="url(#dp-a)"/>
 <text class="dp-sm" x="209" y="92" text-anchor="middle">① request</text>
@@ -70,9 +72,10 @@ chosen emulator pod, which streams tokens back. The endpoint picker scrapes queu
 <text class="dp-sm" x="388" y="186">③ chosen pod</text>
 <path class="dp-ln" d="M460,96L638,92" marker-end="url(#dp-a)"/>
 <text class="dp-sm" x="548" y="84" text-anchor="middle">④ forward + stream</text>
-<path class="dp-ln dp-dash" d="M640,200C560,200 520,270 476,270" marker-end="url(#dp-a)"/>
-<text class="t2 dp-sm" x="560" y="268" text-anchor="middle">metrics scrape</text>
-<text class="t2 dp-sm" x="560" y="282" text-anchor="middle">(queue, KV usage)</text>
+<path class="dp-ln dp-dash" d="M640,200C560,200 520,250 476,250" marker-end="url(#dp-a)"/>
+<text class="t2 dp-sm" x="560" y="240" text-anchor="middle">metrics scrape (queue, KV usage)</text>
+<path class="dp-ln dp-dash" style="stroke:var(--s7)" d="M690,218C690,300 560,300 476,300" marker-end="url(#dp-a)"/>
+<text class="dp-sm" x="590" y="316" text-anchor="middle">KV-cache events: blocks stored / removed</text>
 </svg><figcaption>Every router is the same EPP binary with a different config. Parallel benchmarks run 4 isolated copies of
 route + EPP + pods (“lanes”) behind the same gateway, selected by the <code>x-bench-lane</code> request header.</figcaption></figure>
 <p class="sub" style="margin:0">Open-loop Poisson arrivals for 120 s. 300 prompt keys: 25% go to one hot key, the rest follow Zipf(1.1). Each key has a
