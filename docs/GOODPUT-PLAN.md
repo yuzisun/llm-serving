@@ -1,6 +1,6 @@
 # Plan: beat the llm-d default scorers on goodput
 
-Status: steps 1 and 2 done; step 4.2 screened in the simulator. Written 2026-12-12 from the router comparison runs,
+Status: steps 1 and 2 done; steps 4.1, 4.2 and 4.3 screened in the simulator (section "Step 4 screen"). Written 2026-12-12 from the router comparison runs,
 revised the same day after reviewing the final data, and again after step 2 (section "Results after step 2"). Harness and report: `bench/`, page at `docs/index.html` (PR #21). Raw run data is kept locally,
 not committed.
 
@@ -55,6 +55,40 @@ overload is optimistic.
 - **The remaining gap to the default (~5 points) is not about the hot key.** The ring places every other key by hash,
   ignoring load (pod traffic ~1.5× uneven); the default places a new key on the least-loaded pod and then sticks to it.
   That points at steps 4.1 and 4.3 (load-aware placement) as the larger levers.
+
+## Step 4 screen: load-aware placement (simulator, ×1, 2026-12-12)
+Policies added to `sim/emusim.py` (all read the same scraped running + waiting / KV snapshot, refreshed every 50 ms):
+- `score-r<w>` (4.1): ring as one score, w·(1, ½, ¼, 0 by clockwise rank) + 2·queue + 2·(1−KV), max-score picker.
+- `scraped-lf<f>` (4.3): bounded clockwise walk using scraped load instead of the EPP's own counts.
+- `sticky[-d<d>]-lf<f>` (diagnostic): a key new to this EPP replica goes to the least-loaded pod (or of its first d ring
+  pods), then sticks there unless that pod is at the cap. Per-replica key table, like the default's prefix map.
+
+**20 req/s, lane-d layout (goodput %, TPOT ≤ 100 ms):** bounded ×2.0 94.8 · score-r3 88.1 · score-r5 93.4 · scraped ×1.25
+84.8 · scraped ×2.0 94.7 · sticky (no cap) 98.8 · default 99.4. **4.1 and 4.3 are no better than the bounded ring**; not
+worth porting.
+
+**Across 40 layouts (median, worst):**
+
+| policy | one EPP, 20 req/s | split, 20 req/s | one EPP, 28 req/s | split, 28 req/s |
+|---|---|---|---|---|
+| llm-d default (seeds 0–4; layout-independent) | 99.4 | 95.8 | 61–77 | 0–41 |
+| sticky, no cap | 98.5 (96.1) | 94.8 (90.3) | **86.0 (82.5)** | 3.3 (0.0) |
+| sticky-d2 ×2.0 | 97.8 (93.7) | 96.1 (92.9) | 79.6 (65.5) | 42.9 (6.6) |
+| hot-key copies α=3 ×2.0 | 95.4 (83.9) | 95.2 (78.6) | 66.0 (23.5) | **65.5 (15.1)** |
+
+(28 req/s rows use 20 layouts; seeds 1–4 on one layout agree: sticky 81–90, hot-key split 57–74.)
+
+- **The default's edge is load-aware first placement plus stickiness.** Sticky reproduces it at 20 req/s (98.5 vs 99.4) with
+  no queue or KV scorer at all. Capping stickiness tighter hurts (×1.5: 96.0 on lane d).
+- **Past the knee, in single-EPP mode, sticky beats the default by ~15 points** (28 req/s). The default's queue/KV scores
+  move requests off their cached pod as load rises, which adds prefill work. But this is above 95% goodput for both, so by
+  the step 5 headline (capacity at ≥ 95%) it is not yet a win: at 24 req/s sticky is 93.6 against the default's 94–98.
+- **When traffic splits across EPP replicas, every policy that keeps a per-replica table collapses under load** (default and
+  sticky both near 0 at 28 req/s). Only the deterministic ring holds (hot-key copies 65.5). Caveat: the simulator's split
+  model already underestimates the default's split collapse on the cluster (96 predicted vs 47.7 measured at 20 req/s).
+- **Next candidate:** sticky placement whose table is the same on every replica, e.g. a load-aware first choice that is
+  deterministic (from the ring candidates plus scraped load), or a key→pod table shared through the pod
+  (`x-served-by` / KV events). It should keep the single-EPP gain without the split collapse.
 
 ## Where we stood before step 2 (20 req/s, 4 emulator pods, 2 EPP replicas, same seed and pod names in every run)
 
@@ -149,7 +183,7 @@ Arms: prefix-only, prefix+queue, prefix+KV, full default. This can't be read at 
 since 2026-12-12.
 
 ### Step 4: plugin changes — screen in the simulator across layouts first, then A/B the best on the cluster lanes
-1. **Ring as a scorer, not a filter.** Home pod scores 1, falling with clockwise distance, combined with the stock KV and queue
+1. **Ring as a scorer, not a filter — screened, no gain** (`score-r<w>`; section "Step 4 screen"). Home pod scores 1, falling with clockwise distance, combined with the stock KV and queue
    scorers through `max-score-picker`. Its inputs are the ring (identical on every replica) and scraped pod metrics (the same
    for every replica), so it holds up under both topologies. Mostly config plus a small adapter; this is the E5
    "weighted-scorer" arm in `docs/PLAN.md`.
@@ -157,7 +191,7 @@ since 2026-12-12.
    A key's decayed share of requests gives it r = ⌈α·share·N⌉ consecutive ring homes; a request takes the least-loaded.
    Result above: tail protection, ~1 point on average. Go port and cluster A/B deferred until 4.1/4.3 are screened, so the
    cluster time goes to the best combination.
-3. **Cost-weighted load, preferring scraped KV usage** over our own in-flight counts, which are a half view when traffic
+3. **Screened as scraped-load bounded walk, no gain** (`scraped-lf<f>`). Cost-weighted load, preferring scraped KV usage over our own in-flight counts, which are a half view when traffic
    splits (Finding 3).
 4. **Cache-aware spill** (record which pods recently served each key; prefer them on overflow). Last, because a per-replica
    record of past decisions brings back the weakness that hurts the default (Finding 2).
