@@ -1,7 +1,7 @@
 # Router comparison: analysis fixed before the full run
 Written after two 60 s pilots (random vs ring-lf1.25 at 12 and 20 rps, used only to choose the load level), before the full runs.
 
-- **Setup:** client -> Envoy AI Gateway -> custom EPP -> 4 emulator pods (placeholder timings, **not** calibrated to an L4).
+- **Setup:** client -> Envoy AI Gateway -> custom EPP -> 4 emulator pods (placeholder timings; no GPU calibration).
   Open-loop Poisson arrivals; 300 keys, 25% hot key, Zipf(1.1) tail; ~3200-token prompt per key + short unique suffix;
   32 output tokens. Same seed for every arm. Emulator caches are reset before each arm.
 - **Arms:** `random`, `llmd-default` (queue 2, kv-cache 2, prefix-cache 3 scorers), `ring-plain` (loadFactor 1e6, never spills),

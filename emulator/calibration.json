@@ -1,5 +1,5 @@
 {
-  "status": "UNCALIBRATED placeholder: values are plausible guesses, NOT fitted to the L4. Replace from E0 training trials; validate on held-out workloads (E0e) before using emulated results.",
+  "status": "PLACEHOLDER: plausible guesses, not measured on any GPU (the project has none). Compare policies across a range of these values (e.g. prefill_scale 0.5-2), never on absolute numbers.",
   "block_size": 16,
   "kv_blocks": 4096,
   "max_num_seqs": 32,
