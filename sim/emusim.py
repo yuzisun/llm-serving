@@ -1,0 +1,309 @@
+"""Offline twin of the cluster benchmark: the bench/loadgen.py workload, routed by the same policies, served by
+emulator/model.py engines on a virtual clock. A 120 s cluster run takes seconds.
+
+What is exact and what is approximate:
+  - Workload: identical (same schedule, prompts and tokenizer as the loadgen + emulator).
+  - Workers: the same Engine code the emulator pods run, stepped on a virtual clock. No network/gateway/EPP latency.
+  - Ring arms: the Python reference router; placement matched the cluster plugin for 100% of requests (bench/analyze.py).
+    Each EPP replica keeps its own load counters, as in the plugin.
+  - llm-d default: an approximation of queue-scorer (min-max waiting queue), kv-cache-utilization-scorer (1 - KV usage)
+    and prefix-cache-scorer (fraction of 64-token prompt blocks in a per-EPP-replica index of its own past picks, no
+    eviction at this scale), weights 2/2/3, max-score picker with random ties, metrics refreshed every `scrape_s`.
+    Not exact: treat default results as indicative and check them on the cluster.
+
+    uv run python -m sim.emusim run --policy ring-plain --pods emu-a-0,emu-a-1,emu-a-2,emu-a-3
+    uv run python -m sim.emusim validate            # against local cluster runs
+    uv run python -m sim.emusim layouts --policy ring-plain --n 200
+"""
+import argparse
+import glob
+import heapq
+import json
+import random
+import statistics
+from dataclasses import replace
+
+from bench import analyze as A
+from bench.loadgen import key_prefix, schedule
+from emulator.model import Engine, Params, block_hashes, tokenize
+from emulator.server import load_params, CAL
+from router.bounded import BoundedLoadRouter
+
+POLICIES = {"random": None, "llmd-default": None, "ring-plain": 1e6, "ring-lf2.0": 2.0, "ring-lf1.25": 1.25,
+            "ring-lf1.1": 1.1}
+
+
+class Ring:
+    """bounded-load-ch: one BoundedLoadRouter per EPP replica (local counters), shared node ids."""
+
+    def __init__(self, pods, load_factor, n_epp):
+        self.r = []
+        for _ in range(n_epp):
+            r = BoundedLoadRouter(vnodes=100, load_factor=load_factor)
+            for p in pods:
+                r.add_node(f"default/{p}-rank-0")
+            self.r.append(r)
+
+    def choose(self, rid, req, epp, now, sim):
+        return self.r[epp].acquire(rid, req["rkey"]).split("/", 1)[1].removesuffix("-rank-0")
+
+    def release(self, rid, epp):
+        self.r[epp].release(rid)
+
+
+class Random:
+    def __init__(self, pods, rng):
+        self.pods, self.rng = pods, rng
+
+    def choose(self, rid, req, epp, now, sim):
+        return self.rng.choice(self.pods)
+
+    def release(self, rid, epp):
+        pass
+
+
+class LlmdDefault:
+    def __init__(self, pods, n_epp, rng, scrape_s=0.05, weights=(2, 2, 3)):
+        self.pods, self.rng, self.scrape_s, self.w = pods, rng, scrape_s, weights
+        self.index = [{p: set() for p in pods} for _ in range(n_epp)]   # per EPP replica: pod -> block hashes
+        self.snap, self.snap_t = None, -1.0
+
+    def metrics(self, now, sim):
+        if self.snap is None or now - self.snap_t >= self.scrape_s:
+            self.snap = {p: (len(sim.engines[p].waiting), sim.engines[p].kv_usage) for p in self.pods}
+            self.snap_t = now
+        return self.snap
+
+    def choose(self, rid, req, epp, now, sim):
+        m = self.metrics(now, sim)
+        qs = [m[p][0] for p in self.pods]
+        lo, hi = min(qs), max(qs)
+        blocks, idx = req["pblocks"], self.index[epp]
+        best, cands = None, []
+        for p in self.pods:
+            q = 1.0 if hi == lo else (hi - m[p][0]) / (hi - lo)
+            kv = 1.0 - m[p][1]
+            n = 0
+            for h in blocks:
+                if h not in idx[p]:
+                    break
+                n += 1
+            pre = n / len(blocks) if blocks else 0.0
+            s = self.w[0] * q + self.w[1] * kv + self.w[2] * pre
+            if best is None or s > best + 1e-12:
+                best, cands = s, [p]
+            elif abs(s - best) <= 1e-12:
+                cands.append(p)
+        pod = self.rng.choice(cands)
+        idx[pod].update(blocks)
+        return pod
+
+    def release(self, rid, epp):
+        pass
+
+
+class Sim:
+    def __init__(self, pods, params, policy, rate=20, duration=120, seed=0, n_epp=2, epp_mode="one",
+                 keys=300, hot_share=0.25, zipf=1.1, prompt_chars=12800, max_tokens=32, key_bytes=512,
+                 overhead_step_s=0.001, overhead_event_s=0.0001):
+        self.pods, self.params = list(pods), params
+        self.engines = {p: Engine(params) for p in self.pods}
+        self.rng = random.Random(seed + 1)
+        self.n_epp, self.epp_mode = n_epp, epp_mode
+        lf = POLICIES[policy]
+        if policy == "random":
+            self.policy = Random(self.pods, self.rng)
+        elif policy == "llmd-default":
+            self.policy = LlmdDefault(self.pods, n_epp, self.rng)
+        else:
+            self.policy = Ring(self.pods, lf, n_epp)
+        self.name, self.rate, self.duration, self.seed = policy, rate, duration, seed
+        self.sched = schedule(keys, hot_share, zipf, rate, duration, seed)
+        self.prompt_chars, self.max_tokens, self.key_bytes = prompt_chars, max_tokens, key_bytes
+        self.keyinfo = {}
+        # Real-server time the engine model leaves out: event-loop turn per step, one SSE write per emitted token.
+        self.o_step, self.o_ev = overhead_step_s, overhead_event_s
+
+    def key(self, k):
+        if k not in self.keyinfo:
+            pre = key_prefix(k, self.prompt_chars)
+            toks = tokenize(pre)
+            self.keyinfo[k] = {"toks": toks, "rkey": A.router_key(pre, self.key_bytes),
+                               "pblocks": block_hashes(toks, 64)}
+        return self.keyinfo[k]
+
+    def epp_for(self, i):
+        if self.n_epp == 1 or self.epp_mode == "one":
+            return 0
+        return self.rng.randrange(self.n_epp)
+
+    def run(self):
+        heap, n = [], 0
+        for i, (at, k) in enumerate(self.sched):
+            heapq.heappush(heap, (at, n, "arr", i))
+            n += 1
+        stepping = {p: False for p in self.pods}
+        meta, seqs = {}, {}
+
+        def start(p, t):
+            nonlocal n
+            dt, evs = self.engines[p].step(t)
+            if dt == 0.0:
+                stepping[p] = False
+                return
+            stepping[p] = True
+            heapq.heappush(heap, (t + dt + self.o_step + self.o_ev * len(evs), n, "step", (p, evs)))
+            n += 1
+
+        while heap:
+            t, _, kind, x = heapq.heappop(heap)
+            if kind == "arr":
+                i = x
+                at, k = self.sched[i]
+                ki = self.key(k)
+                epp = self.epp_for(i)
+                rid = f"r{i}"
+                p = self.policy.choose(rid, ki, epp, t, self)
+                toks = ki["toks"] + tokenize(f"\nQuestion {i}: summarise.")
+                seqs[rid] = self.engines[p].add(rid, toks, self.max_tokens, t)
+                meta[rid] = (i, k, at, p, epp)
+                if not stepping[p]:
+                    start(p, t)
+            else:
+                p, evs = x
+                for ev in evs:
+                    if ev.done:
+                        self.policy.release(ev.seq.id, meta[ev.seq.id][4])
+                start(p, t)
+        recs = []
+        for rid, (i, k, at, p, epp) in sorted(meta.items(), key=lambda kv: kv[1][0]):
+            s = seqs[rid]
+            r = {"i": i, "key": k, "at": at, "status": 200, "served_by": p, "prompt_tokens": len(s.tokens),
+                 "cached_tokens": s.cached_tokens, "co_prefill_tokens": s.co_prefill_tokens, "epp": epp}
+            if s.finished is not None:
+                r.update(complete=True, tokens=s.out, ttft=s.first_token - at, e2e=s.finished - at)
+                if s.out > 1:
+                    r["tpot"] = (s.finished - s.first_token) / (s.out - 1)
+            else:
+                r.update(complete=False)
+            recs.append(r)
+        pods = {p: {"success": len(e.finished), "prefix_hits": e.prefix_hits, "prefix_queries": e.prefix_queries}
+                for p, e in self.engines.items()}
+        return {"arm": self.name, "repeat": 0, "rate": self.rate, "duration": self.duration, "pods": pods,
+                "epp_before": {}, "epp_after": {}, "loadgen": {"args": {"prompt_chars": self.prompt_chars},
+                                                              "requests": recs}}
+
+
+def goodput(doc, tpot=A.SLO_TPOT, warm=A.WARM):
+    win = [r for r in doc["loadgen"]["requests"] if r["at"] >= warm]
+    return sum(1 for r in win if r.get("complete") and r["ttft"] <= A.SLO_TTFT and r.get("tpot", 0) <= tpot) / len(win)
+
+
+def base_params(scale=1.0):
+    p, _ = load_params(CAL)
+    return replace(p, prefill_per_token_s=p.prefill_per_token_s * scale)
+
+
+def simulate(policy, pods, scale=1.0, **kw):
+    return Sim(pods, base_params(scale), policy, **kw).run()
+
+
+def cmd_run(a):
+    doc = simulate(a.policy, a.pods.split(","), a.scale, rate=a.rate, duration=a.duration, seed=a.seed,
+                   n_epp=a.epp, epp_mode=a.epp_mode)
+    s = A.summarize(doc)
+    print(json.dumps({"goodput": s["goodput"], "goodput_150": goodput(doc, 0.150), "hit_rate": s["hit_rate"],
+                      "imbalance": s["imbalance"], "ttft": s["ttft"], "tpot": s["tpot"],
+                      "pod_requests": s["pod_requests"]}, indent=1))
+
+
+def cmd_validate(a):
+    """Re-simulate every local cluster run (same pods, policy, seed, rate, prefill scale, EPP split) and compare."""
+    files = sorted(sum((glob.glob(g, recursive=True) for g in a.globs), []))
+    print("| run | lane/pods | EPP split | cluster | sim | diff | cluster hit | sim hit |")
+    print("|---|---|---|---|---|---|---|---|")
+    diffs = []
+    for f in files:
+        d = A.read(f)
+        if d["arm"] not in POLICIES or "loadgen" not in d:
+            continue
+        pods = sorted(d["pods"])
+        split = A.epp_split(d)
+        mode = "split" if split and len(split) > 1 and min(split) > 0.2 * sum(split) else "one"
+        scale = (d.get("emu_overrides") or {}).get("prefill_scale", 1)
+        sim = simulate(d["arm"], pods, scale, rate=d["rate"], duration=d["duration"], seed=d.get("seed", 0),
+                       n_epp=2, epp_mode=mode)
+        c, s = A.summarize(d), A.summarize(sim)
+        diffs.append((d["arm"], s["goodput"] - c["goodput"]))
+        label = d.get("lane") or pods[0].rsplit("-", 1)[0]
+        print(f"| {f.split('results/')[-1]} | {label} | {mode} | {100 * c['goodput']:.1f}% | {100 * s['goodput']:.1f}% "
+              f"| {100 * (s['goodput'] - c['goodput']):+.1f} | {100 * (c['hit_rate'] or 0):.1f}% | {100 * s['hit_rate']:.1f}% |")
+    for arm in sorted({x for x, _ in diffs}):
+        ds = [y for x, y in diffs if x == arm]
+        print(f"{arm}: n={len(ds)} mean diff {100 * statistics.mean(ds):+.1f} pts, "
+              f"max |diff| {100 * max(map(abs, ds)):.1f} pts")
+
+
+def layout_stats(pods, keys=300, hot_share=0.25, zipf=1.1, prompt_chars=12800):
+    """Expected traffic share per pod from the key popularity and the ring layout (no simulation)."""
+    w = [hot_share] + [(1 - hot_share) * (1 / r ** zipf) for r in range(1, keys)]
+    z = sum(w[1:]) / (1 - hot_share)
+    w = [w[0]] + [x / z for x in w[1:]]
+    ring = A.ring_for(tuple(sorted(pods)))
+    share = {p: 0.0 for p in pods}
+    for k in range(keys):
+        share[A.home_pod(ring, A.router_key(key_prefix(k, prompt_chars)))] += w[k]
+    hot = A.home_pod(ring, A.router_key(key_prefix(0, prompt_chars)))
+    return {"max_share": max(share.values()), "hot_pod_share": share[hot], "shares": share}
+
+
+def cmd_layouts(a):
+    rng = random.Random(a.layout_seed)
+    rows = []
+    for j in range(a.n):
+        tag = "".join(rng.choice("bcdfghjklmnpqrstvwxz2456789") for _ in range(5))
+        pods = [f"emu-{tag}-{i}" for i in range(4)]
+        doc = simulate(a.policy, pods, a.scale, rate=a.rate, duration=a.duration, seed=a.seed)
+        st = layout_stats(pods)
+        rows.append({"pods": pods, "goodput": goodput(doc), "goodput_150": goodput(doc, 0.150),
+                     "hit": A.summarize(doc)["hit_rate"], **{k: st[k] for k in ("max_share", "hot_pod_share")}})
+        if (j + 1) % 20 == 0:
+            print(f"  {j + 1}/{a.n}", flush=True)
+    gs = sorted(r["goodput"] for r in rows)
+    q = lambda p: gs[min(len(gs) - 1, int(p * len(gs)))]
+    print(f"{a.policy} x{a.scale:g} rate {a.rate}: goodput over {a.n} layouts: min {100 * gs[0]:.1f} p10 {100 * q(.1):.1f} "
+          f"median {100 * q(.5):.1f} p90 {100 * q(.9):.1f} max {100 * gs[-1]:.1f}")
+    if a.out:
+        with open(a.out, "w") as fh:
+            json.dump(rows, fh)
+    xs, ys = [r["max_share"] for r in rows], [r["goodput"] for r in rows]
+    if len(rows) > 2 and len(set(ys)) > 1:
+        print(f"correlation(goodput, max pod traffic share) = {statistics.correlation(xs, ys):+.2f}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    r = sp.add_parser("run")
+    r.add_argument("--policy", default="ring-plain", choices=list(POLICIES))
+    r.add_argument("--pods", default="emu-a-0,emu-a-1,emu-a-2,emu-a-3")
+    v = sp.add_parser("validate")
+    v.add_argument("globs", nargs="*", default=["results/bench/**/*.json*"])
+    l = sp.add_parser("layouts")
+    l.add_argument("--policy", default="ring-plain", choices=list(POLICIES))
+    l.add_argument("--n", type=int, default=200)
+    l.add_argument("--layout-seed", type=int, default=0)
+    l.add_argument("--out")
+    for p in (r, l):
+        p.add_argument("--scale", type=float, default=1.0, help="prefill cost multiplier")
+        p.add_argument("--rate", type=float, default=20)
+        p.add_argument("--duration", type=float, default=120)
+        p.add_argument("--seed", type=int, default=0)
+    r.add_argument("--epp", type=int, default=2)
+    r.add_argument("--epp-mode", choices=["one", "split"], default="one")
+    a = ap.parse_args()
+    {"run": cmd_run, "validate": cmd_validate, "layouts": cmd_layouts}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
