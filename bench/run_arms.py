@@ -73,7 +73,8 @@ def scrape_epp():
                         raise
                     time.sleep(2)
             out[p] = {re.sub(r'\{.*', '', l.rsplit(" ", 1)[0]) + ("".join(re.findall(r'(?:hook|cause)="[^"]*"', l)) or ""): float(l.rsplit(" ", 1)[1])
-                      for l in t.splitlines() if l.startswith("router_") and "node_load" not in l}
+                      for l in t.splitlines() if (l.startswith("router_") and "node_load" not in l)
+                      or l.startswith("llm_d_epp_fairness_id_resolved_total")}
     finally:
         for pr in procs:
             pr.terminate()
@@ -119,6 +120,7 @@ def main():
     ap.add_argument("--rate", type=float, required=True)
     ap.add_argument("--duration", type=float, default=150)
     ap.add_argument("--repeats", type=int, default=1)
+    ap.add_argument("--repeat-offset", type=int, default=0, help="first repeat index (to add repeats to an existing run)")
     ap.add_argument("--seed", type=int, default=0, help="same workload seed for every arm")
     ap.add_argument("--out", default="results/bench")
     a = ap.parse_args()
@@ -126,7 +128,7 @@ def main():
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     arms = a.arms.split(",")
-    for rep in range(a.repeats):
+    for rep in range(a.repeat_offset, a.repeat_offset + a.repeats):
         order = arms if rep % 2 == 0 else list(reversed(arms))   # alternate order to spread drift
         for arm in order:
             t0 = time.time()

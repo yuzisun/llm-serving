@@ -1,0 +1,29 @@
+<section class="card warn"><h2 style="margin-top:0">Read this first</h2>
+<p class="sub" style="margin:0">Workers are <b>CPU emulators with placeholder timings, not calibrated to an L4</b>. The results show how the
+gateway, endpoint picker and routing policies behave under this cost model. They are not GPU performance numbers. The gap between
+the policies depends on one emulator constant (prompt-processing cost per token), which has not been measured on real hardware yet.</p></section>
+
+<section class="card"><h2 style="margin-top:0">What we found</h2>
+<ol style="margin:0;padding-left:20px">
+<li><b>Cache affinity is most of the game.</b> At 20 req/s, random placement collapses to 3% goodput. Every affinity-aware policy lands at 79–99%.</li>
+<li><b>The llm-d default scorers are bimodal: 99.3, 99.5 / 82.8, 81.4, 82.3%.</b> Their prefix map is kept per EPP replica. With 2 replicas,
+Envoy sometimes sent every request to one replica and sometimes split them. Split traffic halves what each map sees, and the hit rate drops
+from 79% to 66%. Upstream runs a single active EPP for this reason, so the fair single-EPP figure is about 99.4%.</li>
+<li><b>The consistent-hash ring is stable but lower: 91.1–91.4% across 4 runs</b>, with or without the split, because placement is computed from
+the key alone. Its losses are almost all per-token time (TPOT). Cache misses make a pod re-process a long prompt, which stalls every request
+decoding there. The ring's load cap counts requests rather than this cost, and its spills go to pods that usually lack the prompt.</li>
+<li><b>Bounding the load didn't help yet.</b> ×2.0 ≈ unbounded (91.9 vs 91.3%), ×1.25 slightly lower (89.8%), ×1.1 clearly worse (78.9%).
+Spilling trades cache hits for balance, and here hits matter more.</li>
+<li>At 14 req/s, every affinity-aware policy is at 99.8–99.9% and random is at 84%.</li>
+</ol>
+<p class="sub" style="margin:10px 0 0">The improvement plan (cost-aware load, cache-aware spill, ring as a scorer, a capacity-at-SLO rate sweep in
+both EPP topologies) is in <code>docs/GOODPUT-PLAN.md</code>.</p></section>
+
+<section class="card"><h2 style="margin-top:0">Method</h2>
+<p class="sub" style="margin:0">Path: load generator (in-cluster Job) → Envoy AI Gateway → custom EPP (llm-d-router v1.1.0, 2 replicas) → 4
+emulator pods. Open-loop Poisson arrivals for 120 s. 300 prompt keys: 25% go to one hot key, the rest follow Zipf(1.1). Each key has a
+~3,200-token shared prefix plus a short unique question, and each answer is 32 tokens. Every arm uses the same seed; the EPP is restarted and
+emulator caches are reset before each run. <b>Good request:</b> HTTP 200, stream finished, TTFT ≤ 2 s and mean TPOT ≤ 100 ms, counted for requests
+arriving after the first 30 s. These definitions were fixed before the main runs (<code>bench/PREREGISTERED.md</code>).
+<b>Deviation:</b> the plan was 2 repeats per arm. After the default scorers' two runs disagreed by 16 points, 3 more default runs and 2 more of
+the unbounded and ×1.25 rings were added. All runs are shown. Raw run data is kept out of the repository.</p></section>
