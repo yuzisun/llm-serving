@@ -1,0 +1,356 @@
+"""Render the router-comparison page (docs/index.html) from results/bench/{r20,r14}/*.json.
+
+    uv run python -m bench.report [--r20 results/bench/r20] [--r14 results/bench/r14] [--out docs/index.html]
+
+Charts are inline SVG (no JS libraries): fixed categorical slots per arm, hairline grids, <=24px bars, value labels,
+hover tooltips, and a table view for every figure. Palette: validated with the dataviz skill's validate_palette.js."""
+import argparse
+import html
+import json
+import math
+import pathlib
+
+from . import analyze as A
+
+ARMS = ["random", "llmd-default", "ring-plain", "ring-lf1.1", "ring-lf1.25", "ring-lf2.0"]
+NAMES = {"random": "Random", "llmd-default": "llm-d default scorers", "ring-plain": "Ring, unbounded",
+         "ring-lf1.1": "Bounded ×1.1", "ring-lf1.25": "Bounded ×1.25", "ring-lf2.0": "Bounded ×2.0"}
+SLOT = {a: i + 1 for i, a in enumerate(ARMS)}          # fixed: colour follows the arm, never its rank
+e = html.escape
+HEAD = 1.2   # headroom beyond the last tick so end-of-bar value labels never clip
+
+CSS = """
+.viz{color-scheme:light;--surface:#fff;--page:#f9f9f9;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;
+--s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--good:#006c10;--bad:#dc3c3d}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme=light])) .viz{color-scheme:dark;--surface:#191919;--page:#0b0b0b;
+--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;
+--good:#53c556}}
+body{margin:0;background:var(--page,#f9f9f9);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+.viz{background:var(--page);color:var(--ink);padding:24px 16px 64px}
+main{max-width:940px;margin:0 auto}h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:40px 0 8px}
+.sub{color:var(--ink2);margin:0 0 20px}.card{background:var(--surface);border:1px solid rgba(128,128,128,.18);border-radius:10px;padding:16px 18px;margin:14px 0}
+figure{margin:0}figcaption{color:var(--ink2);font-size:13px;margin-top:6px}svg{width:100%;height:auto;display:block}
+svg text{fill:var(--ink);font:12px system-ui,sans-serif}svg .t2{fill:var(--ink2)}svg .ttl{font-weight:600;font-size:13px}
+.grid{stroke:var(--grid);stroke-width:1}.axis{stroke:var(--axis);stroke-width:1}.ring{stroke:var(--surface);stroke-width:2}
+.hit{fill:transparent}.hov:hover{opacity:.82}.legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 8px;font-size:13px;color:var(--ink2)}
+.legend i{display:inline-block;width:14px;height:0;border-top:3px solid;vertical-align:middle;margin-right:6px;border-radius:2px}
+table{border-collapse:collapse;font-size:13px;width:100%}th,td{white-space:nowrap;padding:4px 8px;border-bottom:1px solid var(--grid);text-align:right;
+font-variant-numeric:tabular-nums}th:first-child,td:first-child{text-align:left}th{color:var(--ink2);font-weight:600}
+details{margin-top:8px;font-size:13px;color:var(--ink2)}summary{cursor:pointer}code{background:rgba(128,128,128,.14);padding:1px 5px;border-radius:4px}
+#tip{position:fixed;pointer-events:none;background:var(--surface);color:var(--ink);border:1px solid var(--axis);border-radius:8px;
+padding:6px 10px;font-size:12px;display:none;z-index:9;box-shadow:0 2px 8px rgba(0,0,0,.18);max-width:280px}#tip b{display:block;font-size:14px}
+#tip span{color:var(--ink2)}.warn{border-left:4px solid #fbb315}.pill{font-size:12px;color:var(--ink2)}
+"""
+JS = """
+const tip=document.getElementById('tip');
+function show(ev,t){const [v,...rest]=t.split('\\n');tip.replaceChildren();const b=document.createElement('b');b.textContent=v;tip.appendChild(b);
+for(const r of rest){const s=document.createElement('span');s.textContent=r;tip.appendChild(s);tip.appendChild(document.createElement('br'));}
+tip.style.display='block';const w=tip.offsetWidth;tip.style.left=Math.min(ev.clientX+14,innerWidth-w-8)+'px';tip.style.top=(ev.clientY+14)+'px';}
+document.addEventListener('pointermove',ev=>{const el=ev.target.closest&&ev.target.closest('[data-tip]');if(el)show(ev,el.dataset.tip);else tip.style.display='none';});
+document.addEventListener('focusin',ev=>{const el=ev.target.closest('[data-tip]');if(el){const r=el.getBoundingClientRect();show({clientX:r.left+r.width/2,clientY:r.top},el.dataset.tip);}});
+document.addEventListener('focusout',()=>tip.style.display='none');
+"""
+
+
+def col(arm):
+    return f"var(--s{SLOT[arm]})"
+
+
+def nice_max(v, steps=(1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10)):
+    if not v or v <= 0:
+        return 1.0
+    mag = 10 ** math.floor(math.log10(v))
+    return next(s * mag for s in steps if s * mag >= v)
+
+
+def bar_path(x0, y, w, h, r=4):
+    if w <= 0:
+        return ""
+    r = min(r, w, h / 2)   # rounded data end, square at the baseline
+    return f"M{x0:.1f},{y:.1f}h{w - r:.1f}a{r},{r} 0 0 1 {r},{r}v{h - 2 * r:.1f}a{r},{r} 0 0 1 -{r},{r}h-{w - r:.1f}z"
+
+
+def agg(runs, f):
+    vals = [f(r) for r in runs]
+    vals = [v for v in vals if v is not None]
+    return (sum(vals) / len(vals), vals) if vals else (None, [])
+
+
+def hbar_panels(panels, arms, label_w=150, W=900, row=30, bar=16):
+    """panels: [{title, data:{arm:(mean, [per-repeat])}, fmt, xmax}]. One row per arm, one panel per metric."""
+    n = len(panels)
+    gap = 28
+    pw = (W - label_w - gap * (n - 1) - 20) / n
+    top = 34
+    H = top + row * len(arms) + 22
+    s = [f'<svg viewBox="0 0 {W} {H}" role="img">']
+    for i, a in enumerate(arms):
+        y = top + i * row + row / 2
+        s.append(f'<text x="{label_w - 12}" y="{y + 4:.0f}" text-anchor="end">{e(NAMES[a])}</text>')
+    for k, p in enumerate(panels):
+        x0 = label_w + k * (pw + gap)
+        s.append(f'<text class="ttl" x="{x0}" y="16">{e(p["title"])}</text>')
+        scale = p["xmax"] * HEAD
+        for t in range(0, 3):
+            gx = x0 + pw * (p["xmax"] * t / 2) / scale
+            s.append(f'<line class="{"axis" if t == 0 else "grid"}" x1="{gx:.1f}" x2="{gx:.1f}" y1="{top - 4}" y2="{H - 22}"/>')
+            s.append(f'<text class="t2" x="{gx:.1f}" y="{H - 6}" text-anchor="{"start" if t == 0 else "middle" if t == 1 else "end"}">{e(p["fmt"](p["xmax"] * t / 2, True))}</text>')
+        for i, a in enumerate(arms):
+            m, reps = p["data"].get(a, (None, []))
+            y = top + i * row + (row - bar) / 2
+            if m is None:
+                s.append(f'<text class="t2" x="{x0 + 6}" y="{y + 12:.0f}">{p.get("none", "not run")}</text>')
+                continue
+            w = max(2.0, pw * min(m / scale, 1))
+            tip = f'{NAMES[a]}\n{p["title"]}: {p["fmt"](m, False)}' + ("\nrepeats: " + ", ".join(p["fmt"](v, False) for v in reps) if len(reps) > 1 else "")
+            s.append(f'<g class="hov" tabindex="0" data-tip="{e(tip)}"><path d="{bar_path(x0, y, w, bar)}" style="fill:{col(a)}"/>'
+                     f'<rect class="hit" x="{x0}" y="{y - 6}" width="{pw:.0f}" height="{bar + 12}"/></g>')
+            far = x0 + w
+            if len(reps) > 1:
+                for v in reps:
+                    cx = x0 + pw * min(v / scale, 1)
+                    far = max(far, cx + 4)
+                    s.append(f'<circle class="ring" cx="{cx:.1f}" cy="{y + bar / 2:.1f}" r="3.5" style="fill:var(--ink)"/>')
+            s.append(f'<text x="{far + 6:.1f}" y="{y + 12:.0f}">{e(p["fmt"](m, False))}</text>')
+    s.append("</svg>")
+    return "".join(s)
+
+
+def legend(arms):
+    return '<div class="legend">' + "".join(f'<span><i style="border-color:{col(a)}"></i>{e(NAMES[a])}</span>' for a in arms) + "</div>"
+
+
+def table(head, rows):
+    h = "".join(f"<th>{e(c)}</th>" for c in head)
+    b = "".join("<tr>" + "".join(f"<td>{e(str(c))}</td>" for c in r) + "</tr>" for r in rows)
+    return f"<details><summary>Table view</summary><table><tr>{h}</tr>{b}</table></details>"
+
+
+def f_pct(v, axis=False):
+    return f"{v * 100:.0f}%" if axis else f"{v * 100:.1f}%"
+
+
+def f_s(v, axis=False):
+    return f"{v:.1f}s" if axis else f"{v:.2f} s"
+
+
+def f_x(v, axis=False):
+    return f"{v:.1f}×" if axis else f"{v:.2f}×"
+
+
+def cdf_chart(groups, arms, W=900, H=340):
+    L, R, T, B = 52, 20, 14, 40
+    vals = [v for a in arms for r in groups[a] for v in r["cdf"] if v]
+    lo, hi = 10 ** math.floor(math.log10(max(min(vals), 1e-3))), 10 ** math.ceil(math.log10(max(vals)))
+    X = lambda v: L + (W - L - R) * (math.log10(max(v, lo)) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+    Y = lambda p: T + (H - T - B) * (1 - p)
+    s = [f'<svg viewBox="0 0 {W} {H}" role="img">']
+    for p in (0, .25, .5, .75, 1):
+        s.append(f'<line class="{"axis" if p == 0 else "grid"}" x1="{L}" x2="{W - R}" y1="{Y(p):.1f}" y2="{Y(p):.1f}"/>'
+                 f'<text class="t2" x="{L - 8}" y="{Y(p) + 4:.1f}" text-anchor="end">{int(p * 100)}%</text>')
+    d = int(math.log10(hi) - math.log10(lo))
+    for k in range(d + 1):
+        v = lo * 10 ** k
+        s.append(f'<line class="grid" x1="{X(v):.1f}" x2="{X(v):.1f}" y1="{T}" y2="{H - B}"/>'
+                 f'<text class="t2" x="{X(v):.1f}" y="{H - B + 16}" text-anchor="middle">{v:g} s</text>')
+    s.append(f'<text class="t2" x="{(L + W - R) / 2}" y="{H - 6}" text-anchor="middle">time to first token (log scale)</text>')
+    for a in arms:
+        pts = sorted(v for r in groups[a] for v in r["cdf"])
+        n = len(pts)
+        step = max(1, n // 120)
+        idx = list(range(0, n, step)) + ([n - 1] if (n - 1) % step else [])
+        path = " ".join(f"{'M' if k == 0 else 'L'}{X(pts[i]):.1f},{Y((i + .5) / n):.1f}" for k, i in enumerate(idx))
+        s.append(f'<path d="{path}" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="stroke:{col(a)}"/>')
+        for q, p in (("p50", .5), ("p95", .95), ("p99", .99)):
+            m, reps = agg(groups[a], lambda r, q=q: r["ttft"][q])
+            if m:
+                tip = f'{NAMES[a]}\nTTFT {q}: {m:.2f} s' + ("\nrepeats: " + ", ".join(f"{v:.2f}" for v in reps) if len(reps) > 1 else "")
+                s.append(f'<g tabindex="0" data-tip="{e(tip)}"><circle class="ring" cx="{X(m):.1f}" cy="{Y(p):.1f}" r="4" style="fill:{col(a)}"/>'
+                         f'<circle class="hit" cx="{X(m):.1f}" cy="{Y(p):.1f}" r="12"/></g>')
+    s.append("</svg>")
+    return "".join(s)
+
+
+def timeline_grid(groups, arms, W=900):
+    cols, pw, ph = 3, 270, 130
+    rows = math.ceil(len(arms) / cols)
+    H = rows * (ph + 44)
+    s = [f'<svg viewBox="0 0 {W} {H}" role="img">']
+    for i, a in enumerate(arms):
+        ox, oy = 40 + (i % cols) * (pw + 24), 26 + (i // cols) * (ph + 44)
+        tl = {}
+        for r in groups[a]:
+            for t, g in r["timeline"]:
+                if g is not None:
+                    tl.setdefault(t, []).append(g)
+        pts = sorted((t, sum(v) / len(v)) for t, v in tl.items())
+        tmax = max(t for t, _ in pts) + A.WINDOW if pts else 120
+        X = lambda t: ox + pw * t / tmax
+        Y = lambda g: oy + ph * (1 - g)
+        s.append(f'<text class="ttl" x="{ox}" y="{oy - 10}">{e(NAMES[a])}</text>')
+        s.append(f'<rect x="{ox}" y="{oy}" width="{pw * A.WARM / tmax:.1f}" height="{ph}" style="fill:var(--grid);opacity:.55"/>')
+        for g in (0, .5, 1):
+            s.append(f'<line class="{"axis" if g == 0 else "grid"}" x1="{ox}" x2="{ox + pw}" y1="{Y(g):.1f}" y2="{Y(g):.1f}"/>'
+                     + (f'<text class="t2" x="{ox - 6}" y="{Y(g) + 4:.1f}" text-anchor="end">{int(g * 100)}%</text>' if i % cols == 0 else ""))
+        s.append(f'<text class="t2" x="{ox}" y="{oy + ph + 14}">0 s</text><text class="t2" x="{ox + pw}" y="{oy + ph + 14}" text-anchor="end">{tmax:.0f} s</text>')
+        if pts:
+            path = " ".join(f"{'M' if k == 0 else 'L'}{X(t + A.WINDOW / 2):.1f},{Y(g):.1f}" for k, (t, g) in enumerate(pts))
+            s.append(f'<path d="{path}" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="stroke:{col(a)}"/>')
+            for t, g in pts:
+                tip = f"{NAMES[a]}\ngoodput {g * 100:.0f}%\nrequests arriving {t:.0f}–{t + A.WINDOW:.0f} s" + (" (warm-up)" if t < A.WARM else "")
+                s.append(f'<g tabindex="0" data-tip="{e(tip)}"><circle class="ring" cx="{X(t + A.WINDOW / 2):.1f}" cy="{Y(g):.1f}" r="4" style="fill:{col(a)}"/>'
+                         f'<circle class="hit" cx="{X(t + A.WINDOW / 2):.1f}" cy="{Y(g):.1f}" r="12"/></g>')
+    s.append("</svg>")
+    return "".join(s)
+
+
+def podshare_chart(groups, arms, W=900, row=34, label_w=150):
+    top, pw = 30, W - label_w - 40
+    H = top + row * len(arms) + 24
+    X = lambda v: label_w + pw * v / 0.5
+    s = [f'<svg viewBox="0 0 {W} {H}" role="img">']
+    for t in (0, .1, .2, .3, .4, .5):
+        s.append(f'<line class="{"axis" if t == 0 else "grid"}" x1="{X(t):.1f}" x2="{X(t):.1f}" y1="{top - 6}" y2="{H - 24}"/>'
+                 f'<text class="t2" x="{X(t):.1f}" y="{H - 8}" text-anchor="middle">{int(t * 100)}%</text>')
+    s.append(f'<line x1="{X(.25):.1f}" x2="{X(.25):.1f}" y1="{top - 6}" y2="{H - 24}" stroke-width="2" style="stroke:var(--ink2)"/>'
+             f'<text class="t2" x="{X(.25) + 6:.1f}" y="{top - 12}">perfectly even: 25%</text>')
+    for i, a in enumerate(arms):
+        y = top + i * row + row / 2
+        s.append(f'<text x="{label_w - 12}" y="{y + 4:.0f}" text-anchor="end">{e(NAMES[a])}</text>')
+        for ri, r in enumerate(groups[a]):
+            tot = sum(r["pod_requests"])
+            for k, n in enumerate(sorted(r["pod_requests"])):
+                dy = (ri - (len(groups[a]) - 1) / 2) * 10
+                tip = f"{NAMES[a]}\n{n / tot * 100:.1f}% of requests ({int(n)})\nrepeat {r['repeat'] + 1}, pod ranked {k + 1} of {len(r['pod_requests'])} by load"
+                s.append(f'<g tabindex="0" data-tip="{e(tip)}"><circle class="ring" cx="{X(n / tot):.1f}" cy="{y + dy:.1f}" r="4" style="fill:{col(a)}"/>'
+                         f'<circle class="hit" cx="{X(n / tot):.1f}" cy="{y + dy:.1f}" r="11"/></g>')
+    s.append("</svg>")
+    return "".join(s)
+
+
+def sim_rows():
+    from sim.sim1 import run
+    out = []
+    for kind, lf, arm in (("plain", 1.25, "ring-plain"), ("bounded", 1.1, "ring-lf1.1"), ("bounded", 1.25, "ring-lf1.25"), ("bounded", 2.0, "ring-lf2.0")):
+        s = run(kind=kind, load_factor=lf)
+        out.append((arm, s["goodput"]))
+    return out
+
+
+def build(r20, r14, notes=""):
+    g20 = A.by_arm(r20, ARMS)
+    g14 = A.by_arm(r14, ARMS)
+    arms = list(g20)
+    rate20 = r20[0]["rate"] if r20 else "?"
+    rate14 = r14[0]["rate"] if r14 else None
+    M = lambda groups, f: {a: agg(groups[a], f) if a in groups else (None, []) for a in arms}
+    sections = []
+
+    # 1 goodput
+    gp = {"title": f"goodput at {rate20:g} req/s", "data": M(g20, lambda r: r["goodput"]), "fmt": f_pct, "xmax": 1.0}
+    panels = [gp]
+    if g14:
+        panels.insert(0, {"title": f"goodput at {rate14:g} req/s", "data": M(g14, lambda r: r["goodput"]), "fmt": f_pct, "xmax": 1.0})
+    sections.append(("Goodput", f"Share of requests that completed within the SLOs (TTFT ≤ {A.SLO_TTFT:g} s, mean TPOT ≤ {A.SLO_TPOT * 1000:.0f} ms, HTTP 200, stream finished).",
+                     hbar_panels(panels, arms),
+                     "Bars are the mean of the runs; dark dots are individual runs. Higher is better.",
+                     table(["arm"] + [p["title"] for p in panels], [[NAMES[a]] + [f_pct(p["data"][a][0]) if p["data"][a][0] is not None else "not run" for p in panels] for a in arms])))
+
+    # 2 TTFT percentiles
+    tp = [{"title": f"TTFT {q}", "data": M(g20, lambda r, q=q: r["ttft"][q]), "fmt": f_s,
+           "xmax": nice_max(max([agg(g20[a], lambda r, q=q: r["ttft"][q])[0] or 0 for a in arms]))} for q in ("p50", "p95", "p99")]
+    sections.append((f"Time to first token at {rate20:g} req/s", "Lower is better. Each panel has its own scale.",
+                     hbar_panels(tp, arms), "", table(["arm"] + [p["title"] for p in tp], [[NAMES[a]] + [f_s(p["data"][a][0]) for p in tp] for a in arms])))
+
+    # 3 CDF
+    sections.append((f"TTFT distribution at {rate20:g} req/s", "Cumulative share of requests that had received a first token by each time. Dots mark p50, p95 and p99. Further left is better.",
+                     legend(arms) + cdf_chart(g20, arms), "", ""))
+
+    # 4 cache / balance / spill
+    pn = [{"title": "prefix-cache hit rate", "data": M(g20, lambda r: r["hit_rate"]), "fmt": f_pct, "xmax": 1.0},
+          {"title": "busiest pod vs average", "data": M(g20, lambda r: r["imbalance"]), "fmt": f_x,
+           "xmax": nice_max(max(agg(g20[a], lambda r: r["imbalance"])[0] or 0 for a in arms) )},
+          {"title": "requests that spilled", "data": M(g20, lambda r: r["spill_rate"]), "fmt": f_pct, "none": "n/a (no ring)", "xmax": nice_max(max([agg(g20[a], lambda r: r["spill_rate"])[0] or 0 for a in arms]) or .1)}]
+    sections.append(("Cache reuse, balance and spilling", "Hit rate is from the emulator pods' own counters (whole run). “Busiest pod vs average” is the largest pod's request count divided by the mean (1.00× is perfectly even). Spill rate is only defined for the ring arms (the plugin's own counter); other arms show “n/a”.",
+                     hbar_panels(pn, arms), "",
+                     table(["arm", "hit rate", "busiest / avg", "spill rate"], [[NAMES[a]] + [f(pn[k]["data"][a][0]) if pn[k]["data"][a][0] is not None else "n/a" for k, f in enumerate((f_pct, f_x, f_pct))] for a in arms])))
+
+    # 5 pod shares
+    sections.append(("How requests were spread across the four pods", "One dot per pod and repeat, sorted so the lightest-loaded pod is leftmost. Plain ring is unbounded, so its hot key piles onto one pod.",
+                     podshare_chart(g20, arms), "", ""))
+
+    # 6 timeline
+    sections.append((f"Goodput over time at {rate20:g} req/s", "Goodput per 10 s of arrivals (mean of repeats). The grey band is the cache warm-up excluded from the headline numbers.",
+                     timeline_grid(g20, arms), "", ""))
+
+    body = "".join(f'<section class="card"><h2 style="margin-top:0">{e(t)}</h2><p class="sub" style="margin-bottom:8px">{e(sub)}</p><figure>{svg}'
+                   f'{("<figcaption>" + e(cap) + "</figcaption>") if cap else ""}</figure>{tbl}</section>' for t, sub, svg, cap, tbl in sections)
+
+    # full table
+    rows = []
+    for a in arms:
+        rs = g20[a]
+        g = lambda f: agg(rs, f)[0]
+        rows.append([NAMES[a], len(rs), f_pct(g(lambda r: r["goodput"])), "–".join(f"{v * 100:.1f}" for v in (min(r["goodput"] for r in rs), max(r["goodput"] for r in rs))) + "%",
+                     sum(r["errors"] for r in rs), f_s(g(lambda r: r["ttft"]["p50"])), f_s(g(lambda r: r["ttft"]["p95"])), f_s(g(lambda r: r["ttft"]["p99"])),
+                     f"{g(lambda r: r['tpot']['p50']) * 1000:.0f} ms", f"{g(lambda r: r['tpot']['p95']) * 1000:.0f} ms", f_s(g(lambda r: r["e2e"]["p95"])),
+                     f_pct(g(lambda r: r["hit_rate"])), f_x(g(lambda r: r["imbalance"])),
+                     f_pct(g(lambda r: r["spill_rate"])) if g(lambda r: r["spill_rate"]) is not None else "n/a",
+                     f"{sum(r['overflow'] or 0 for r in rs):.0f}" if rs[0]["overflow"] is not None else "n/a"])
+    full = ('<section class="card"><h2 style="margin-top:0">All numbers</h2><div style="overflow-x:auto"><table><tr>' + "".join(f"<th>{c}</th>" for c in
+            ["arm", "runs", "goodput", "range", "errors", "TTFT p50", "p95", "p99", "TPOT p50", "p95", "e2e p95", "hit rate", "busiest/avg", "spill", "overflow"])
+            + "</tr>" + "".join("<tr>" + "".join(f"<td>{e(str(c))}</td>" for c in r) + "</tr>" for r in rows) + f"</table></div><p class='pill'>Window: requests arriving at t ≥ {A.WARM:g} s. Errors are counted in the window across all repeats.</p></section>")
+
+    def split_txt(r):
+        sp = r["epp_split"]
+        if not sp:
+            return "not recorded"
+        if len(sp) < 2 or sp[1] == 0:
+            return "one replica"
+        return f"split {sp[0] / sum(sp) * 100:.0f} / {sp[1] / sum(sp) * 100:.0f}"
+    runrows = [[NAMES[a], r["repeat"] + 1, f_pct(r["goodput"]), f_pct(r["hit_rate"]), split_txt(r)]
+               for a in arms for r in sorted(g20[a], key=lambda r: r["repeat"])]
+    runs = ('<section class="card"><h2 style="margin-top:0">Run by run, and the EPP replica split</h2>'
+            '<p class="sub">The EPP ran as 2 replicas. Envoy holds long-lived gRPC connections to them, and after each EPP restart it '
+            'either sent every request to one replica or split them about evenly. The llm-d prefix scorer keeps its map of “which pod holds '
+            'which prompt” per replica, so a split halves what each map sees. The ring computes placement from the key alone, so it is unaffected. '
+            '“not recorded”: the run predates the per-replica counter.</p><div style="overflow-x:auto"><table><tr>'
+            + "".join(f"<th>{c}</th>" for c in ["arm", "run", "goodput", "hit rate", "EPP replicas"]) + "</tr>"
+            + "".join("<tr>" + "".join(f"<td>{e(str(c))}</td>" for c in r) + "</tr>" for r in runrows) + "</table></div></section>")
+
+    sims = ""
+    try:
+        sr = dict(sim_rows())
+        sims = ('<section class="card"><h2 style="margin-top:0">Simulator vs cluster</h2><p class="sub">The repo’s discrete-event simulator (<code>sim1</code>, abstract time units, its own SLO) next to the cluster result for the same router settings. '
+                'Magnitudes are not comparable; compare the ordering.</p><table><tr><th>arm</th><th>sim1 goodput</th><th>cluster goodput</th></tr>'
+                + "".join(f"<tr><td>{e(NAMES[a])}</td><td>{sr[a] * 100:.1f}%</td><td>{f_pct(agg(g20[a], lambda r: r['goodput'])[0]) if a in g20 else 'not run'}</td></tr>" for a in sr)
+                + "</table></section>")
+    except Exception as ex:   # simulator not importable: omit rather than fake it
+        sims = f"<!-- simulator comparison omitted: {e(str(ex))} -->"
+
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Router comparison on a KServe-style LLM serving path</title><style>{CSS}</style></head><body><div class="viz"><main>
+<h1>Which router keeps goodput up?</h1><p class="sub">Random, llm-d default scorers, plain consistent hashing and bounded-load consistent hashing, behind a real gateway and endpoint picker.</p>
+{notes}{body}{full}{runs}{sims}
+</main></div><div id="tip" role="tooltip"></div><script>{JS}</script></body></html>"""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--r20", default="results/bench/r20")
+    ap.add_argument("--r14", default="results/bench/r14")
+    ap.add_argument("--notes", default="bench/report_notes.html")
+    ap.add_argument("--out", default="docs/index.html")
+    a = ap.parse_args()
+    r20, r14 = A.load_dir(a.r20), (A.load_dir(a.r14) if pathlib.Path(a.r14).exists() else [])
+    notes = pathlib.Path(a.notes).read_text() if pathlib.Path(a.notes).exists() else ""
+    out = pathlib.Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(build(r20, r14, notes))
+    summ = pathlib.Path(a.r20).parent / "summary.json"
+    summ.write_text(json.dumps({"r20": r20, "r14": r14}, indent=1))
+    print(f"wrote {out} ({out.stat().st_size // 1024} KB) and {summ}")
+
+
+if __name__ == "__main__":
+    main()

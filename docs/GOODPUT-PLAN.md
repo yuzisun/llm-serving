@@ -1,7 +1,7 @@
 # Plan: beat the llm-d default scorers on goodput
 
 Status: plan only, nothing implemented. Written 2026-12-12 from the router comparison runs
-(`bench/`, raw data under `results/bench/`; harness and report in the bench-compare PR).
+(`bench/`; raw run data is kept locally, not committed; harness and report in PR #21).
 All numbers below come from **emulated workers with uncalibrated placeholder timings**. They describe
 gateway/EPP/router behaviour under that cost model, not L4 performance.
 

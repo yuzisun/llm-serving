@@ -1,0 +1,14 @@
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: bounded-load-ch
+  parameters: {vnodes: 100, loadFactor: 1000000, tentativeTTL: "10s"}
+- type: max-score-picker
+- type: metrics-data-source
+  parameters: {scheme: "http", path: "/metrics", insecureSkipVerify: true}
+- type: core-metrics-extractor
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: bounded-load-ch
+  - pluginRef: max-score-picker
