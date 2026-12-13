@@ -8,17 +8,35 @@ import argparse
 import json
 import pathlib
 import re
+import shlex
 import subprocess
 import time
 import urllib.request
 
-NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v4"
+NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v5"   # v5: + --prompt-mix
 URL = "http://llm-gateway.default.svc.cluster.local/v1/chat/completions"
 ARMS = pathlib.Path(__file__).with_name("arms")
 
 
-def sh(cmd, check=True, **kw):
-    return subprocess.run(cmd, shell=True, check=check, capture_output=True, text=True, **kw).stdout
+TRANSIENT = ("Unable to connect", "connection refused", "i/o timeout", "TLS handshake", "EOF",
+             "context deadline exceeded", "ServiceUnavailable", "the server is currently unable")
+
+
+def sh(cmd, check=True, retries=10, **kw):
+    """Run a shell command; retry (up to ~5 min) only when the API server is unreachable, and keep stderr in errors."""
+    for attempt in range(retries + 1):
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, **kw)
+        if r.returncode == 0 or not any(t in r.stderr for t in TRANSIENT) or attempt == retries:
+            break
+        time.sleep(min(5 * 2 ** attempt, 30))
+    if check and r.returncode:
+        raise ShError(r.returncode, cmd, r.stdout, r.stderr)
+    return r.stdout
+
+
+class ShError(subprocess.CalledProcessError):
+    def __str__(self):
+        return f"{super().__str__()}\n{(self.stderr or '').strip()[-800:]}"
 
 
 def live_pods(label):
@@ -43,8 +61,15 @@ def reset_emulators(pods, overrides=None):
             "data=sys.argv[1].encode())).read().decode())")
     out = {}
     for p in pods:
-        r = subprocess.run(["kubectl", "exec", p, "--", "python", "-c", code, json.dumps(overrides or {})],
-                           check=True, capture_output=True, text=True).stdout
+        cmd = " ".join(shlex.quote(a) for a in ["kubectl", "exec", p, "--", "python", "-c", code, json.dumps(overrides or {})])
+        for attempt in range(12):           # 409 = requests still in flight (e.g. a leftover loadgen): let them drain
+            try:
+                r = sh(cmd)
+                break
+            except subprocess.CalledProcessError as e:
+                if "409" not in (e.stderr or "") or attempt == 11:
+                    raise
+                time.sleep(10)
         assert "reset" in r, r
         out[p] = json.loads(r).get("params")
     return out

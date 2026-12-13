@@ -30,7 +30,7 @@ import statistics
 from dataclasses import replace
 
 from bench import analyze as A
-from bench.loadgen import key_prefix, schedule
+from bench.loadgen import key_chars, key_prefix, schedule
 from emulator.model import Engine, Params, block_hashes, tokenize
 from emulator.server import load_params, CAL
 from router.bounded import BoundedLoadRouter
@@ -64,8 +64,11 @@ def parse_bal(policy):
 
 
 def known(policy):
-    return (re.fullmatch(r"kvs-lf[0-9.e+]+(-e[0-9.]+)?|precise(-e[0-9.]+)?", policy) is not None or policy in POLICIES or parse_hot(policy) is not None or parse_bal(policy) is not None or parse_param(policy, "score-r") is not None
+    return (re.fullmatch(r"kvs-lf[0-9.e+]+(-d[0-9]+)?(-l)?(-k[0-9.]+)?(-e[0-9.]+)?|precise(-q[0-9.]+)?(-e[0-9.]+)?", policy) is not None or COST.fullmatch(policy) is not None or policy in POLICIES or parse_hot(policy) is not None or parse_bal(policy) is not None or parse_param(policy, "score-r") is not None
             or parse_param(policy, "scraped-lf") is not None or parse_sticky(policy) is not None)
+
+
+COST = re.compile(r"(cost|kvh)(?:-h([0-9.]+))?(?:-w([0-9.]+))?(?:-c([0-9.]+))?(?:-e([0-9.]+))?(?:-s([0-9.]+))?")
 
 
 def parse_sticky(policy):
@@ -243,8 +246,8 @@ class Precise:
     """llm-d precise-prefix-cache-scorer stand-in: the default's queue / KV / prefix scores (2/2/3), with the prefix score
     from KV events (the same on every replica) instead of a per-replica index of past picks."""
 
-    def __init__(self, pods, rng, delay_s=0.05, weights=(2, 2, 3)):
-        self.pods, self.rng, self.w = pods, rng, weights
+    def __init__(self, pods, rng, delay_s=0.05, weights=(2, 2, 3), qthr=None):
+        self.pods, self.rng, self.w, self.qthr = pods, rng, weights, qthr   # qthr: absolute queue score 1 - w/qthr
         self.m, self.kv = Scraped(pods), KVView(pods, delay_s=delay_s)
 
     def choose(self, rid, req, epp, now, sim):
@@ -254,7 +257,10 @@ class Precise:
         blocks = req["eblocks"]
         best, cands = None, []
         for p in self.pods:
-            q = 1.0 if hi == lo else (hi - m[p][0]) / (hi - lo)
+            if self.qthr:
+                q = max(0.0, 1.0 - m[p][0] / self.qthr)
+            else:
+                q = 1.0 if hi == lo else (hi - m[p][0]) / (hi - lo)
             pre = matched(blocks, view[p]) / len(blocks) if blocks else 0.0
             sc = self.w[0] * q + self.w[1] * (1.0 - m[p][2]) + self.w[2] * pre
             if best is None or sc > best + 1e-12:
@@ -271,16 +277,25 @@ class KVSticky:
     """Sticky placement on a shared view. Holders = pods whose published cache has at least `min_match` of the key's
     prefix blocks, plus pods this replica sent the key to in the last `pending_s` (events not in yet). Go to the
     least-loaded holder (scraped running + waiting) unless it is at ceil(lf * (total + 1) / N); otherwise, or with no
-    holder, the least-loaded pod. Ties: the key's ring order, so replicas agree."""
+    holder, the least-loaded pod. Ties: the key's ring order, so replicas agree.
+    d: a new key (no holder) only considers its first d pods in ring order (power of d choices), so simultaneous new
+    keys spread instead of herding onto the one least-loaded pod. local: add this replica's own placements since the
+    last scrape to the scraped load."""
 
-    def __init__(self, pods, lf, n_epp, delay_s=0.05, min_match=0.5, pending_s=2.0):
+    def __init__(self, pods, lf, n_epp, delay_s=0.05, min_match=0.5, pending_s=2.0, d=None, local=False, kvw=0.0):
         self.pods, self.lf, self.min_match, self.pending_s = pods, lf, min_match, pending_s
+        self.d, self.local, self.recent = d, local, [[] for _ in range(n_epp)]   # recent: (t, pod) placements
+        self.kvw = kvw          # kvw > 0: load += kvw * KV usage (pinned blocks, so long prompts weigh more)
         self.order, self.m, self.kv = ring_order(pods), Scraped(pods), KVView(pods, delay_s=delay_s)
         self.pending = [dict() for _ in range(n_epp)]      # replica -> key -> {pod: t}
 
     def choose(self, rid, req, epp, now, sim):
         m, view = self.m.get(now, sim), self.kv.get(now, sim)
-        load = {p: m[p][0] + m[p][1] for p in self.pods}
+        load = {p: m[p][0] + m[p][1] + self.kvw * m[p][2] for p in self.pods}
+        if self.local:
+            rec = self.recent[epp] = [(t, p) for t, p in self.recent[epp] if t >= self.m.t]   # snapshot precedes same-instant picks
+            for _, p in rec:
+                load[p] += 1
         order = self.order(req["rkey"])
         blocks = req["eblocks"]
         need = max(1, int(self.min_match * len(blocks)))
@@ -293,13 +308,104 @@ class KVSticky:
             if load[best] < cap:
                 pick = best
         if pick is None:
-            pick = min(order, key=lambda p: load[p])
+            pick = min(order[:self.d] if (self.d and not holders) else order, key=lambda p: load[p])
+        if self.local:
+            self.recent[epp].append((now, pick))
         mine[pick] = now
         self.pending[epp][req["rkey"]] = mine
         return pick
 
     def release(self, rid, epp):
         pass
+
+
+class KVCost:
+    """SLO-cost placement on the shared KV view. For each pod, estimate the share of SLO budget that serving this request
+    there would consume, and pick the cheapest:
+        own   = (queue ahead + own uncached prefill, in chunked steps) / TTFT SLO
+        harm  = running(p) * own uncached prefill time / (output tokens * TPOT headroom)
+    Uncached prefill is the request's blocks not in the pod's published cache (or not recently sent there by this
+    replica, as KV-sticky's pending record). Queue ahead = waiting(p) requests, each costing the average uncached
+    prefill this replica has been placing (an EWMA over its own decisions), times `wait_frac`.
+    The engine timings come from config (`cal` scales them, to test mis-calibration). Ties: the key's ring order."""
+
+    def __init__(self, pods, n_epp, params, max_tokens, delay_s=0.05, harm=1.0, pending_s=2.0, wait_frac=1.0, cal=1.0):
+        self.pods, self.p, self.out, self.harm, self.pending_s, self.wait_frac = pods, params, max_tokens, harm, pending_s, wait_frac
+        self.c_pref, self.c_seq, self.base = (params.prefill_per_token_s * cal, params.step_per_seq_s * cal,
+                                              params.step_base_s * cal)
+        self.order, self.m, self.kv = ring_order(pods), Scraped(pods), KVView(pods, delay_s=delay_s)
+        self.pending = [dict() for _ in range(n_epp)]
+        self.headroom = max(1e-3, A.SLO_TPOT - (self.base + self.c_seq * params.max_num_seqs / 2))
+        self.avg_miss = [0.0] * n_epp          # EWMA of uncached prompt tokens per placed request, per replica
+
+    def choose(self, rid, req, epp, now, sim):
+        m, view = self.m.get(now, sim), self.kv.get(now, sim)
+        blocks, bs = req["eblocks"], self.p.block_size
+        L = len(req["toks"])
+        q_each = self.avg_miss[epp] * self.c_pref * self.wait_frac
+        mine = {p: t for p, t in self.pending[epp].get(req["rkey"], {}).items() if now - t < self.pending_s}
+        best, pick, pick_miss = None, None, 0
+        for p in self.order(req["rkey"]):
+            waiting, running = m[p][0], m[p][1]
+            hit = len(blocks) if p in mine else matched(blocks, view[p])
+            miss = max(0, L - hit * bs)
+            pre = miss * self.c_pref
+            steps = max(1, -(-miss // self.p.max_batched_tokens))
+            ttft = waiting * q_each + pre + steps * (self.base + self.c_seq * running)
+            cost = ttft / A.SLO_TTFT + self.harm * running * pre / (self.out * self.headroom)
+            if best is None or cost < best - 1e-12:
+                best, pick, pick_miss = cost, p, miss
+        self.avg_miss[epp] += 0.05 * (pick_miss - self.avg_miss[epp])
+        mine[pick] = now
+        self.pending[epp][req["rkey"]] = mine
+        return pick
+
+    def release(self, rid, epp):
+        pass
+
+
+class KVHybrid(KVCost):
+    """KV-sticky's locality, with KVCost's estimates deciding the exceptions:
+      - holders (>= min_match of the prompt cached, or sent there by this replica in the last pending_s): take the
+        cheapest holder, unless its predicted TTFT is over the SLO and some pod is predicted to meet the SLO in at most
+        `spill` of the holder's predicted TTFT; then take the cheapest such pod. When every pod is over the SLO
+        (overload) nobody spills, so locality is kept exactly when it matters most.
+      - no holder: the cheapest pod by SLO cost (uncached size and the decoding requests it would stall)."""
+
+    def __init__(self, *a, min_match=0.5, spill=0.5, **kw):
+        super().__init__(*a, **kw)
+        self.min_match, self.spill = min_match, spill
+
+    def choose(self, rid, req, epp, now, sim):
+        m, view = self.m.get(now, sim), self.kv.get(now, sim)
+        blocks, bs, L = req["eblocks"], self.p.block_size, len(req["toks"])
+        need = max(1, int(self.min_match * len(blocks)))
+        q_each = self.avg_miss[epp] * self.c_pref * self.wait_frac
+        mine = {p: t for p, t in self.pending[epp].get(req["rkey"], {}).items() if now - t < self.pending_s}
+        est = {}
+        for p in self.order(req["rkey"]):
+            waiting, running = m[p][0], m[p][1]
+            hit = len(blocks) if p in mine else matched(blocks, view[p])
+            miss = max(0, L - hit * bs)
+            pre = miss * self.c_pref
+            steps = max(1, -(-miss // self.p.max_batched_tokens))
+            ttft = waiting * q_each + pre + steps * (self.base + self.c_seq * running)
+            cost = ttft / A.SLO_TTFT + self.harm * running * pre / (self.out * self.headroom)
+            est[p] = (cost, ttft, miss, p in mine or hit >= need)
+        cheapest = lambda ps: min(ps, key=lambda p: est[p][0])     # min keeps ring order on ties
+        holders = [p for p in est if est[p][3]]
+        if holders:
+            pick = cheapest(holders)
+            if est[pick][1] > A.SLO_TTFT:
+                ok = [p for p in est if est[p][1] <= A.SLO_TTFT and est[p][1] <= self.spill * est[pick][1]]
+                if ok:
+                    pick = cheapest(ok)
+        else:
+            pick = cheapest(list(est))
+        self.avg_miss[epp] += 0.05 * (est[pick][2] - self.avg_miss[epp])
+        mine[pick] = now
+        self.pending[epp][req["rkey"]] = mine
+        return pick
 
 
 class LlmdDefault:
@@ -344,7 +450,7 @@ class LlmdDefault:
 
 class Sim:
     def __init__(self, pods, params, policy, rate=20, duration=120, seed=0, n_epp=2, epp_mode="one",
-                 keys=300, hot_share=0.25, zipf=1.1, prompt_chars=12800, max_tokens=32, key_bytes=512,
+                 keys=300, hot_share=0.25, zipf=1.1, prompt_chars=12800, max_tokens=32, key_bytes=512, prompt_mix="",
                  overhead_step_s=0.001, overhead_event_s=0.0001):
         self.pods, self.params = list(pods), params
         self.engines = {p: Engine(params) for p in self.pods}
@@ -352,12 +458,24 @@ class Sim:
         self.n_epp, self.epp_mode = n_epp, epp_mode
         hot, wr, slf = parse_hot(policy), parse_param(policy, "score-r"), parse_param(policy, "scraped-lf")
         stk, bal = parse_sticky(policy), parse_bal(policy)
-        kvs = re.fullmatch(r"kvs-lf([0-9.e+]+)(?:-e([0-9.]+))?", policy)
-        pre = re.fullmatch(r"precise(?:-e([0-9.]+))?", policy)
-        if kvs:
-            self.policy = KVSticky(self.pods, float(kvs.group(1)), n_epp, delay_s=float(kvs.group(2) or 0.05))
+        kvs = re.fullmatch(r"kvs-lf([0-9.e+]+)(?:-d([0-9]+))?(-l)?(?:-k([0-9.]+))?(?:-e([0-9.]+))?", policy)
+        pre = re.fullmatch(r"precise(?:-q([0-9.]+))?(?:-e([0-9.]+))?", policy)
+        cost = COST.fullmatch(policy)
+        if cost:
+            h, w, c, e, sp = (float(g) if g else None for g in cost.groups()[1:])
+            kw = dict(delay_s=e if e is not None else 0.05, harm=h if h is not None else 1.0,
+                      wait_frac=w if w is not None else 1.0, cal=c if c is not None else 1.0)
+            if cost.group(1) == "kvh":
+                self.policy = KVHybrid(self.pods, n_epp, params, max_tokens, spill=sp if sp is not None else 0.5, **kw)
+            else:
+                self.policy = KVCost(self.pods, n_epp, params, max_tokens, **kw)
+        elif kvs:
+            self.policy = KVSticky(self.pods, float(kvs.group(1)), n_epp, delay_s=float(kvs.group(5) or 0.05),
+                                   d=int(kvs.group(2)) if kvs.group(2) else None, local=bool(kvs.group(3)),
+                                   kvw=float(kvs.group(4) or 0))
         elif pre:
-            self.policy = Precise(self.pods, self.rng, delay_s=float(pre.group(1) or 0.05))
+            self.policy = Precise(self.pods, self.rng, delay_s=float(pre.group(2) or 0.05),
+                                  qthr=float(pre.group(1)) if pre.group(1) else None)
         elif bal is not None:
             self.policy = Ring(self.pods, None, n_epp, make=lambda: BalancedRouter(
                 vnodes=100, alpha=bal[0], load_factor=bal[1], slack=bal[2], choices=bal[3],
@@ -379,14 +497,14 @@ class Sim:
             self.policy = Ring(self.pods, POLICIES[policy], n_epp)
         self.name, self.rate, self.duration, self.seed = policy, rate, duration, seed
         self.sched = schedule(keys, hot_share, zipf, rate, duration, seed)
-        self.prompt_chars, self.max_tokens, self.key_bytes = prompt_chars, max_tokens, key_bytes
+        self.prompt_chars, self.max_tokens, self.key_bytes, self.prompt_mix = prompt_chars, max_tokens, key_bytes, prompt_mix
         self.keyinfo = {}
         # Real-server time the engine model leaves out: event-loop turn per step, one SSE write per emitted token.
         self.o_step, self.o_ev = overhead_step_s, overhead_event_s
 
     def key(self, k):
         if k not in self.keyinfo:
-            pre = key_prefix(k, self.prompt_chars)
+            pre = key_prefix(k, key_chars(k, self.prompt_chars, self.prompt_mix))
             toks = tokenize(pre)
             self.keyinfo[k] = {"toks": toks, "rkey": A.router_key(pre, self.key_bytes),
                                "pblocks": block_hashes(toks, 64), "eblocks": block_hashes(toks, self.params.block_size)}

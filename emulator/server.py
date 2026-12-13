@@ -54,6 +54,8 @@ class Server:
         self.base = self.params = params
         self.cache_config_info = cache_config_info
         self.kv = kv                                   # kvevents.Publisher or None
+        self.kv_delay_s, self.kv_drop = 0.0, 0.0       # fault injection for event lag / loss (set at reset)
+        self.kv_rng = random.Random(0)
         self.engine, self.metrics = self.new_engine(params), Metrics(MODEL, cache_config_info)
         self.t0, self.startup_s = time.monotonic(), startup_s
         self.wake, self.streams = asyncio.Event(), {}   # seq id -> asyncio.Queue
@@ -67,9 +69,16 @@ class Server:
         return e
 
     def flush_kv(self):
-        if self.kv and self.engine.kv_events:
-            self.kv.publish(self.engine.kv_events)
-            self.engine.kv_events.clear()
+        if not (self.kv and self.engine.kv_events):
+            return
+        raw = list(self.engine.kv_events)
+        self.engine.kv_events.clear()
+        if self.kv_drop and self.kv_rng.random() < self.kv_drop:
+            self.kv.skip()                 # lost batch: the subscriber sees a sequence gap
+        elif self.kv_delay_s > 0:
+            asyncio.get_running_loop().call_later(self.kv_delay_s, self.kv.publish, raw)
+        else:
+            self.kv.publish(raw)
 
     async def shutdown(self, srv, timeout):
         """SIGTERM, like vLLM's uvicorn: stop accepting connections, let in-flight requests finish (up to `timeout`)."""
@@ -139,11 +148,14 @@ class Server:
                     req = json.loads(body or b"{}")
                     self.params = override(self.base, req)
                     self.cache_config_info = bool(req.get("cache_config_info", self.cache_config_info))
+                    self.kv_delay_s = float(req.get("kv_delay_s", 0.0))
+                    self.kv_drop = float(req.get("kv_drop", 0.0))
                     self.engine, self.metrics = self.new_engine(self.params), Metrics(MODEL, self.cache_config_info)
                     if self.kv:
                         self.kv.publish([("cleared",)])
                     out = {"reset": True, "params": dataclasses.asdict(self.params),
-                           "cache_config_info": self.cache_config_info}
+                           "cache_config_info": self.cache_config_info,
+                           "kv_delay_s": self.kv_delay_s, "kv_drop": self.kv_drop}
                     await self.reply(writer, 200, json.dumps(out), "application/json")
             elif method == "POST" and path in ("/v1/chat/completions/render", "/v1/completions/render"):
                 chat = path.startswith("/v1/chat")

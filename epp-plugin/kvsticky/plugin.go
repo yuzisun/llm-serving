@@ -5,8 +5,13 @@
 //
 //	holders  = endpoints whose cached prefix covers at least minMatch of the request's blocks
 //	           (with the producer's speculativeIndexing on, this includes this replica's recent picks)
+//	load     = running + waiting + kvWeight * KV-cache usage (0-1)
+//	           + (localAccounting) this replica's picks of the endpoint since its metrics were last scraped
 //	cap      = ceil(loadFactor * (total load + 1) / N)
 //	choice   = the least-loaded holder if it is below cap, else the least-loaded endpoint
+//
+// kvWeight makes long prompts weigh more (they pin more KV blocks), and localAccounting stops a burst of new prompts
+// from herding onto the endpoint that looked least loaded at the last scrape (docs/GOODPUT-PLAN.md, "Beating precise").
 //
 // Ties go to the endpoint with the highest rendezvous hash of (prompt key, endpoint), so replicas agree and new keys
 // spread. The chosen endpoint scores 1, all others 0; use it alone with max-score-picker. Endpoints a filter removed
@@ -20,7 +25,9 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -46,6 +53,8 @@ type Params struct {
 	LoadFactor                  float64 `json:"loadFactor"`
 	KeyHeader                   string  `json:"keyHeader"`
 	KeyPrefixBytes              int     `json:"keyPrefixBytes"`
+	KVWeight                    float64 `json:"kvWeight"`
+	LocalAccounting             bool    `json:"localAccounting"`
 }
 
 // Stats count decisions: Holder (least-loaded holder), Spill (holder at cap), New (no holder), NoInfo (no match
@@ -61,7 +70,13 @@ type Plugin struct {
 	lf        float64
 	keyHeader string
 	keyBytes  int
+	kvw       float64
+	local     bool
 	Stats     Stats
+
+	mu     sync.Mutex
+	recent map[string][]time.Time // endpoint ID -> this replica's recent picks (localAccounting)
+	now    func() time.Time
 }
 
 var decisions = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -84,12 +99,13 @@ func New(name string, p Params) (*Plugin, error) {
 	if p.KeyPrefixBytes == 0 {
 		p.KeyPrefixBytes = blch.DefaultKeyPrefixBytes
 	}
-	if p.MinMatch < 0 || p.MinMatch > 1 || p.LoadFactor < 1 {
-		return nil, fmt.Errorf("%s: need 0 <= minMatch <= 1 and loadFactor >= 1", Type)
+	if p.MinMatch < 0 || p.MinMatch > 1 || p.LoadFactor < 1 || p.KVWeight < 0 {
+		return nil, fmt.Errorf("%s: need 0 <= minMatch <= 1, loadFactor >= 1 and kvWeight >= 0", Type)
 	}
 	return &Plugin{
 		name: name, key: attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(p.PrefixMatchInfoProducerName),
 		minMatch: p.MinMatch, lf: p.LoadFactor, keyHeader: lowerASCII(p.KeyHeader), keyBytes: p.KeyPrefixBytes,
+		kvw: p.KVWeight, local: p.LocalAccounting, recent: map[string][]time.Time{}, now: time.Now,
 	}, nil
 }
 
@@ -122,12 +138,28 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{Required: map[fwkplugin.DataKey]any{p.key: attrprefix.PrefixCacheMatchInfo{}}}
 }
 
-func load(ep fwksched.Endpoint) int {
+// load is the endpoint's scraped running + waiting requests, plus kvWeight * KV usage, plus (localAccounting) this
+// replica's picks since the endpoint's metrics were last updated. Caller holds p.mu.
+func (p *Plugin) load(ep fwksched.Endpoint) float64 {
 	m := ep.GetMetrics()
-	if m == nil {
-		return 0
+	l := 0.0
+	var scraped time.Time
+	if m != nil {
+		l = float64(m.RunningRequestsSize+m.WaitingQueueSize) + p.kvw*m.KVCacheUsagePercent
+		scraped = m.UpdateTime
 	}
-	return m.RunningRequestsSize + m.WaitingQueueSize
+	if p.local {
+		id := ep.GetMetadata().ID.String()
+		keep := p.recent[id][:0]
+		for _, t := range p.recent[id] {
+			if t.After(scraped) && p.now().Sub(t) < 5*time.Second {
+				keep = append(keep, t)
+			}
+		}
+		p.recent[id] = keep
+		l += float64(len(keep))
+	}
+	return l
 }
 
 func rendezvous(key string, ep fwksched.Endpoint) uint64 {
@@ -139,7 +171,7 @@ func rendezvous(key string, ep fwksched.Endpoint) uint64 {
 }
 
 // least returns the endpoint with the smallest load; ties go to the highest rendezvous hash.
-func least(eps []fwksched.Endpoint, loads map[fwksched.Endpoint]int, key string) fwksched.Endpoint {
+func least(eps []fwksched.Endpoint, loads map[fwksched.Endpoint]float64, key string) fwksched.Endpoint {
 	var best fwksched.Endpoint
 	var bestH uint64
 	for _, e := range eps {
@@ -154,12 +186,14 @@ func least(eps []fwksched.Endpoint, loads map[fwksched.Endpoint]int, key string)
 // Choose is the placement decision (exported for tests).
 func (p *Plugin) Choose(req *fwksched.InferenceRequest, eps []fwksched.Endpoint) (fwksched.Endpoint, string) {
 	key := blch.KeyOf(req, p.keyHeader, p.keyBytes)
-	loads := make(map[fwksched.Endpoint]int, len(eps))
-	total := 0
+	loads := make(map[fwksched.Endpoint]float64, len(eps))
+	total := 0.0
 	var holders []fwksched.Endpoint
 	seen := false
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for _, e := range eps {
-		loads[e] = load(e)
+		loads[e] = p.load(e)
 		total += loads[e]
 		v, ok := e.Get(p.key)
 		if !ok {
@@ -180,8 +214,8 @@ func (p *Plugin) Choose(req *fwksched.InferenceRequest, eps []fwksched.Endpoint)
 	}
 	if len(holders) > 0 {
 		h := least(holders, loads, key)
-		capacity := math.Ceil(p.lf * float64(total+1) / float64(len(eps)))
-		if float64(loads[h]) < capacity {
+		capacity := math.Ceil(p.lf * (total + 1) / float64(len(eps)))
+		if loads[h] < capacity {
 			return h, "holder"
 		}
 		return least(eps, loads, key), "spill"
@@ -195,6 +229,12 @@ func (p *Plugin) Score(_ context.Context, req *fwksched.InferenceRequest, eps []
 		return out
 	}
 	pick, kind := p.Choose(req, eps)
+	if p.local {
+		id := pick.GetMetadata().ID.String()
+		p.mu.Lock()
+		p.recent[id] = append(p.recent[id], p.now())
+		p.mu.Unlock()
+	}
 	switch kind {
 	case "holder":
 		p.Stats.Holder.Add(1)

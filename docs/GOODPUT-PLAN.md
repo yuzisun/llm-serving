@@ -9,6 +9,42 @@ All numbers come from **emulated workers with uncalibrated placeholder timings**
 under that cost model, not GPU performance. The project has no GPU, so there will be no hardware calibration
 (`docs/PLAN.md` Revision 6): results have to hold across a range of cost parameters instead.
 
+## Beating llm-d precise (2026-12-13, in progress)
+
+**Precise's weakness: collapse at the knee.** Simulator, steady state (210 s runs scored from 90 s, so cold-start backlog
+does not count), 8 seeds, 4 pods. When queues form, precise's queue scorer (min-max normalized, weight 2 against prefix 3)
+moves prompts off the pod that caches them. The hit rate drops (about 86% → 75%), prefill demand rises past capacity and the
+backlog never drains: goodput 0% on some seeds. Short cold-start runs hid this.
+
+**Where KV-sticky v1 lost below the knee:** bursts of new prompts all read the same 50 ms-old scrape and went to the same
+idle-looking pod, and KV usage was ignored.
+
+**KV-sticky v2** (`bench/arms/kv-sticky2.yaml`, simulator `kvs-lf1e6-l-k16`):
+- stay on the cache holder unless it is overloaded (as v1)
+- local accounting: each EPP replica adds its own picks made since the pod's last metric scrape (`localAccounting`)
+- load = running + waiting + `kvWeight` × KV usage (`kvWeight: 16`; 8 and 32 are less robust, 32 collapses one seed)
+
+Mixed prompt sizes: `--prompt-mix 400:4,1600:3,3200:2,8000:1` (tokens:weight, one size per key; loadgen and simulator).
+
+| Scenario (goodput, mean / worst of 8 seeds) | llm-d precise | KV-sticky v2 |
+|---|---|---|
+| equal sizes, 24 req/s | 98.9 / 97.8 | 99.2 / 98.1 |
+| mixed sizes, 40 req/s | 98.8 / 97.6 | 98.8 / 97.5 |
+| equal sizes, 28 req/s (knee) | 77.3 / 0 | 94.6 / 88.6 |
+| mixed sizes, 44 req/s (knee) | 84.7 / 0 | 96.9 / 92.2 |
+| mixed, hot prompt 3,200 tokens, 44 req/s | 71.7 / 0 | 97.2 / 94.1 |
+
+Approaches screened and dropped: an SLO-cost scorer and a cost-spill hybrid (lose locality under overload); precise with an
+absolute queue threshold (better below the knee, still collapses some seeds).
+
+**Cluster** (3 lanes, 120 s, 2 runs per cell, v2 with kvWeight 32): mixed sizes at 32 and 36 req/s are a tie (all ≥ 99%).
+Pending: 40 req/s, equal sizes 24/26, kvWeight 16, longer runs at the knee. Recommendation stays llm-d precise until the
+cluster confirms.
+
+**Disruptions** (cluster, 2 runs each, `bench.disruption`): the bounded ring recovers slowest (about 135–145 s after kill,
+restart-all and scale-down) and drops to 70–86% after scale-down; it wins no scenario. KV-sticky and precise are close:
+KV-sticky's worst 5 s in restart-all 85–88% vs 66–68%; precise better in one rollout run.
+
 ## Results after step 2 (2026-12-12)
 
 ### Step 2: prefill cost ×0.5 / ×1 / ×2 at a fixed 20 req/s, 4 lanes (ring layouts), 36 runs

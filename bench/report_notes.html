@@ -9,8 +9,13 @@ performance numbers. Because of that, results are checked across a range of the 
 <li><b>KV-cache events are the biggest improvement.</b> When the pods publish which prompt blocks they hold, every endpoint-picker
 replica routes on the same cache state. On the cluster at 24 req/s, with traffic split across the two replicas, the llm-d default
 scores 5–8% goodput and llm-d's precise prefix scorer (which reads those events) 98–99%.</li>
-<li><b>Our router does not beat llm-d's precise scorer.</b> Our KV-sticky scorer reads the same events and scores 93–98% at 24 req/s,
-about 3 points behind (2 runs per cell, so suggestive). Recommendation: use llm-d's precise prefix cache; our plugins stay as baselines.</li>
+<li><b>llm-d precise has a weakness near capacity, and KV-sticky v2 targets it.</b> In the simulator (steady state, 8 seeds) precise
+can collapse at the knee: as queues form, its queue score moves prompts off the pod that caches them, hits fall, and the backlog never
+drains (0% goodput on some seeds). KV-sticky v2 (stay on the cache holder, count its own picks between scrapes, weight load by KV usage)
+holds 95–97% mean there and ties precise below the knee. On the cluster the two tie so far (32–36 req/s, mixed prompt sizes); the
+knee runs are in progress, so the recommendation stays llm-d precise until the cluster confirms.</li>
+<li><b>Disruptions do not rescue the hash ring.</b> Kill, restart, scale and rollout on the cluster: the bounded ring recovers slowest
+(about 135–145 s) and wins no scenario. KV-sticky and precise are close.</li>
 <li><b>Why the default collapses:</b> each replica keeps its own record of past picks, so when traffic splits, popular prompts end up
 cached on several pods and the hit rate falls. Any policy with a per-replica table does this; a deterministic ring doesn't, but it
 places keys without looking at load.</li>

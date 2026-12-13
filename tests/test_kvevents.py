@@ -118,3 +118,51 @@ def test_server_publishes_vllm_events_and_render_matches_served_tokens():
             sub.close(linger=0)
             kv.close()
     asyncio.run(main())
+
+
+def test_reset_can_delay_and_drop_events():
+    async def main():
+        port = free_port()
+        kv = Publisher(port, "emu-x-0", "m", FAST.block_size)
+        ctx = zmq.asyncio.Context()
+        sub = ctx.socket(zmq.SUB)
+        sub.connect(f"tcp://127.0.0.1:{port}")
+        sub.setsockopt(zmq.SUBSCRIBE, b"kv@")
+        await asyncio.sleep(0.3)
+        s, srv, drv = await serve(FAST, 0.0, port=0, kv=kv)
+        hport = srv.sockets[0].getsockname()[1]
+
+        async def call(path, body):
+            r, w = await http(hport, "POST", path, body)
+            raw = await r.read()
+            w.close()
+            return raw.partition(b"\r\n\r\n")[2]
+
+        async def request(prompt):
+            await call("/v1/completions", {"model": "m", "prompt": prompt, "max_tokens": 2})
+
+        try:
+            out = json.loads(await call("/admin/reset", {"kv_delay_s": 0.5}))
+            assert out["kv_delay_s"] == 0.5
+            await asyncio.wait_for(sub.recv_multipart(), 1)            # AllBlocksCleared, sent at once
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            await request("delayed prompt " * 40)
+            await asyncio.wait_for(sub.recv_multipart(), 2)
+            assert loop.time() - t0 >= 0.45
+            await call("/admin/reset", {"kv_drop": 1.0})
+            f = await asyncio.wait_for(sub.recv_multipart(), 1)        # cleared
+            seq_after_reset = struct.unpack(">Q", f[1])[0]
+            await request("dropped prompt " * 40)
+            try:
+                await asyncio.wait_for(sub.recv_multipart(), 0.5)
+                raise AssertionError("dropped batch was delivered")
+            except asyncio.TimeoutError:
+                pass
+            assert kv.seq > seq_after_reset + 1                         # sequence advanced: subscriber sees a gap
+        finally:
+            drv.cancel()
+            srv.close()
+            sub.close(linger=0)
+            kv.close()
+    asyncio.run(main())

@@ -36,7 +36,7 @@ This talk covers three things. First, the cluster and the path a request takes. 
 
 - **Router:** plugins inside the llm-d endpoint picker
 - **Agent workflow:** simulate, confirm on the cluster, write up
-- **Eight steps:** ring hash → bounded load → load-aware → KV events
+- **Ten steps:** ring hash → bounded load → load-aware → KV events → beating precise
 
 ::: notes
 The left column is context; the right column is the story. Each experiment step ends with a decision: keep, drop, or change what we measure.
@@ -501,33 +501,108 @@ The honest answer to "did we beat llm-d" is: we beat the llm-d default by a wide
 :::
 
 ---
-## Is the ring hash still useful?
+kicker: Step 9
+---
+## Disruptions: does the ring earn a place?
 
-|||
-### Lost as the main router
+::: chart type=bar title="Cluster goodput after the event, mean of 2 runs (%)" view=chart
+```csv
+Scenario,Bounded ring x2.0,llm-d precise,KV-sticky (ours)
+Kill one worker,94.6,99.9,98.9
+Restart all workers,94.0,98.4,99.0
+Scale 4→3,78.2,97.0,96.9
+Scale 4→5,99.9,100,100
+Rolling update,87.7,91.2,86.7
+```
+:::
 
-- Capacity 18 req/s vs 24–25 for event-driven routing
-- Placement ignores load and cache; layout-dependent
-
-|||
-### Where it may still win (testing now)
-
-- No events, or events lagging or lost
-- EPP restart: ring needs no warm-up
-- Worker rollout and scaling: ~1/N keys move, predictably
-- llm-d itself uses rendezvous hashing across clusters
+The ring ==wins no scenario== and recovers slowest (about 135–145 s); it is retired to a baseline
 
 ::: notes
-Hashing is the right tool where state cannot be shared: across clusters, between replicas that just restarted, or when the event stream fails. That is exactly what the experiments now running test: EPP failover, worker rolling updates, scaling up and down, and injected event lag and loss.
+We expected hashing to shine during disruptions, because only about one key in N moves. It didn't. After a scale-down the moved keys land on pods that are already full, and the ring has no load signal to steer around them: goodput fell to 70 and 86 percent. The event-driven routers re-place keys on idle pods within seconds. Between ours and precise it is close: KV-sticky's worst five seconds during restart-all were 85 to 88 percent against precise's 66 to 68, and precise held better in one rollout run.
+:::
+
+---
+layout: statement
+---
+# Next goal: beat llm-d precise
+
+Same KV events, same information; find where its scoring breaks
+
+::: notes
+After step 8 our router trailed llm-d's precise scorer by about a point. The question for the last step: is there a regime where precise's design is the problem, not the information?
+:::
+
+---
+kicker: Step 10
+---
+## Precise's weakness: collapse near capacity
+
+|||
+### What happens
+
+- Queues form → the queue score pulls prompts ==off the pod that caches them==
+- Hit rate falls (about 86% → 75%) → more prefill work → longer queues
+- A feedback loop: the backlog never drains, goodput ==0%== on some seeds
+- Below the knee, precise is as good as anything
+
+|||
+### Where our v1 lost
+
+- Bursts of new prompts all saw the same stale scrape (50 ms)
+- They piled onto the one pod that looked idle
+- KV usage was ignored: a pod pinned by long prompts still looked free
+
+::: notes
+We found this in the simulator by running longer and steadier: 210 second runs scored after a 90 second warm-up, eight seeds per point, and a mix of prompt sizes, from 400 to 8,000 tokens. Short cold-start runs hid it. The collapse is metastable: the same rate gives 98 percent on one seed and 0 on the next, depending on whether an early burst tips the loop.
+:::
+
+---
+kicker: Step 10
+---
+## KV-sticky v2: stay on the cache, but count honestly
+
+::: chart type=bar title="Simulator goodput, mean of 8 seeds, steady state (%)" view=chart
+```csv
+Scenario,llm-d precise,KV-sticky v2 (ours)
+"Light, equal sizes",98.9,99.2
+"Light, mixed sizes",98.8,98.8
+"Knee, equal sizes",77.3,94.6
+"Knee, mixed sizes",84.7,96.9
+"Knee, mixed, hot prompt long",71.7,97.2
+```
+:::
+
+Worst seed at the knee: precise ==0%== in all three; v2 89–94%
+
+::: notes
+Three changes. One: stay on the pod that holds the prompt's cache unless it is far over the average load, so overload does not scatter cache hits. Two: each endpoint-picker replica counts the picks it made since the last metric scrape, so a burst of new prompts spreads instead of piling onto one idle-looking pod. Three: add sixteen times KV usage to the load, so a pod full of long prompts counts as busy. We swept the KV weight from 8 to 64; 16 was the most robust, and 32 collapses one equal-size seed.
+:::
+
+---
+kicker: Step 10
+---
+## Cluster check
+
+| Mixed sizes | llm-d precise | KV-sticky v2 (KV weight 32) | KV-sticky v1 |
+|---|---|---|---|
+| 32 req/s | 99.7 / 100.0 | 100.0 / 99.9 | 99.7 / 100.0 |
+| 36 req/s | 100.0 / 100.0 | 100.0 / 99.8 | 99.1 / 99.5 |
+
+- Below the knee the cluster agrees with the simulator: ==a tie==
+- **In progress:** 40 req/s, equal sizes at 24/26, KV weight 16, longer steady-state runs at the knee
+
+::: notes
+Two runs per cell, arms rotated across lanes. The simulator's collapse shows up only in steady state near the knee, so the cluster check that decides this is the longer run at the knee, which is queued.
 :::
 
 ---
 ## Next
 
-- **Running:** EPP failover, worker rolling update, scale 4→5 and 4→3, KV-event lag and loss
 - Finer capacity sweep at prefill ×0.5 and ×2 on the cluster
 - llm-d default with its cross-replica syncer as a further baseline
 - Why the cluster knee sits below the simulator's estimate
+- Propose the stay-on-cache and local-accounting ideas upstream to llm-d
 
 [Results page](../index.html) · plan and raw findings: `docs/GOODPUT-PLAN.md` {.meta}
 
