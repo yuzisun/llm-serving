@@ -237,7 +237,7 @@ def cmd_validate(a):
     files = sorted(sum((glob.glob(g, recursive=True) for g in a.globs), []))
     print("| run | lane/pods | EPP split | cluster | sim | diff | cluster hit | sim hit |")
     print("|---|---|---|---|---|---|---|---|")
-    diffs = []
+    diffs, out = [], []
     for f in files:
         d = A.read(f)
         if d["arm"] not in POLICIES or "loadgen" not in d:
@@ -251,8 +251,13 @@ def cmd_validate(a):
         c, s = A.summarize(d), A.summarize(sim)
         diffs.append((d["arm"], s["goodput"] - c["goodput"]))
         label = d.get("lane") or pods[0].rsplit("-", 1)[0]
+        out.append({"file": f.split("results/")[-1], "arm": d["arm"], "layout": label, "epp": mode, "scale": scale,
+                    "cluster": c["goodput"], "sim": s["goodput"], "cluster_hit": c["hit_rate"], "sim_hit": s["hit_rate"]})
         print(f"| {f.split('results/')[-1]} | {label} | {mode} | {100 * c['goodput']:.1f}% | {100 * s['goodput']:.1f}% "
               f"| {100 * (s['goodput'] - c['goodput']):+.1f} | {100 * (c['hit_rate'] or 0):.1f}% | {100 * s['hit_rate']:.1f}% |")
+    if a.out:
+        with open(a.out, "w") as fh:
+            json.dump(out, fh)
     for arm in sorted({x for x, _ in diffs}):
         ds = [y for x, y in diffs if x == arm]
         print(f"{arm}: n={len(ds)} mean diff {100 * statistics.mean(ds):+.1f} pts, "
@@ -304,6 +309,7 @@ def main():
     r.add_argument("--pods", default="emu-a-0,emu-a-1,emu-a-2,emu-a-3")
     v = sp.add_parser("validate")
     v.add_argument("globs", nargs="*", default=["results/bench/**/*.json*"])
+    v.add_argument("--out", help="write per-run comparison JSON (read by bench/report.py)")
     l = sp.add_parser("layouts")
     l.add_argument("--policy", default="ring-plain", type=lambda x: x if known(x) else (_ for _ in ()).throw(argparse.ArgumentTypeError(x)))
     l.add_argument("--n", type=int, default=200)

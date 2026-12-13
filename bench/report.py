@@ -1,14 +1,21 @@
-"""Render the router-comparison page (docs/index.html) from results/bench/{r20,r14}/*.json.
+"""Render the router-comparison page (docs/index.html).
 
-    uv run python -m bench.report [--r20 results/bench/r20] [--r14 results/bench/r14] [--out docs/index.html]
+    uv run python -m bench.report [--r20 results/bench/r20] [--r14 results/bench/r14] [--par results/bench/par]
+        [--iso results/bench/iso] [--sim results/sim] [--out docs/index.html]
+
+Sources: the original comparison (r20/r14), the step 2 sensitivity batch on parallel lanes (par), the lane interference
+check (iso), and simulator outputs (sim: validation.json and layouts-<policy>.json from sim/emusim.py).
 
 Charts are inline SVG (no JS libraries): fixed categorical slots per arm, hairline grids, <=24px bars, value labels,
 hover tooltips, and a table view for every figure. Palette: validated with the dataviz skill's validate_palette.js."""
 import argparse
+import glob
 import html
 import json
 import math
 import pathlib
+import statistics
+from collections import Counter, defaultdict
 
 from . import analyze as A
 
@@ -228,6 +235,187 @@ def podshare_chart(groups, arms, W=900, row=34, label_w=150):
     return "".join(s)
 
 
+LAYOUT_ROWS = [("ring-plain", "Ring, unbounded"), ("ring-lf1.25", "Bounded ×1.25"), ("ring-lf2.0", "Bounded ×2.0"),
+               ("hot-a2-lf1000000", "Hot-key copies α=2, unbounded"), ("hot-a2-lf2.0", "Hot-key copies α=2 + ×2.0"),
+               ("hot-a2-lf1.5", "Hot-key copies α=2 + ×1.5"), ("hot-a3-lf2.0", "Hot-key copies α=3 + ×2.0"),
+               ("llmd-default", "llm-d default (one EPP; 20 layouts)")]
+
+
+def q(vals, p):
+    v = sorted(vals)
+    return v[min(len(v) - 1, int(p * len(v)))]
+
+
+def dist_chart(rows, W=900, label_w=230, row=34):
+    """One row per policy: every layout as a faint dot, p10–p90 as a thick band, median as a tick. Rows carry identity
+    (labels), so a single neutral ink is used rather than series colours."""
+    top, H = 26, 26 + row * len(rows) + 24
+    pw = W - label_w - 90
+    X = lambda v: label_w + pw * v
+    s = [f'<svg viewBox="0 0 {W} {H}" role="img">']
+    for t in range(0, 11, 2):
+        gx = X(t / 10)
+        s.append(f'<line class="{"axis" if t == 0 else "grid"}" x1="{gx:.1f}" x2="{gx:.1f}" y1="{top - 6}" y2="{H - 22}"/>'
+                 f'<text class="t2" x="{gx:.1f}" y="{H - 6}" text-anchor="middle">{t * 10}%</text>')
+    for i, (label, vals) in enumerate(rows):
+        y = top + i * row + row / 2
+        s.append(f'<text x="{label_w - 12}" y="{y + 4:.0f}" text-anchor="end">{e(label)}</text>')
+        for v in vals:
+            s.append(f'<circle cx="{X(v):.1f}" cy="{y:.1f}" r="2.5" style="fill:var(--ink);opacity:.22"/>')
+        lo, md, hi = q(vals, .1), statistics.median(vals), q(vals, .9)
+        s.append(f'<line x1="{X(lo):.1f}" x2="{X(hi):.1f}" y1="{y + 9:.1f}" y2="{y + 9:.1f}" style="stroke:var(--ink);stroke-width:3;stroke-linecap:round"/>')
+        s.append(f'<line x1="{X(md):.1f}" x2="{X(md):.1f}" y1="{y - 9:.1f}" y2="{y + 12:.1f}" style="stroke:var(--ink);stroke-width:2.5"/>')
+        tip = (f"{label}\\nlayouts: {len(vals)}\\nmin {min(vals) * 100:.1f}%  p10 {lo * 100:.1f}%\\nmedian {md * 100:.1f}%  "
+               f"p90 {hi * 100:.1f}%\\nmax {max(vals) * 100:.1f}%  mean {statistics.mean(vals) * 100:.1f}%").replace("\\n", "\n")
+        s.append(f'<rect class="hit" tabindex="0" data-tip="{e(tip)}" x="{label_w}" y="{y - row / 2:.1f}" width="{pw}" height="{row}"/>')
+        s.append(f'<text x="{X(1) + 8:.1f}" y="{y + 4:.0f}">{md * 100:.1f}%</text>')
+    s.append(f'<text class="t2" x="{X(1) + 8:.1f}" y="{top - 10}">median</text></svg>')
+    return "".join(s)
+
+
+def scatter_chart(points, arms, W=900, H=430):
+    """Cluster goodput (x) vs simulator goodput (y) per run; the diagonal is perfect agreement."""
+    L, T, S = 70, 14, H - 60
+    X = lambda v: L + S * v
+    Y = lambda v: T + S * (1 - v)
+    s = [f'<svg viewBox="0 0 {W} {H}" role="img">']
+    for t in range(0, 11, 2):
+        v = t / 10
+        s.append(f'<line class="grid" x1="{X(v):.1f}" x2="{X(v):.1f}" y1="{T}" y2="{T + S}"/><line class="grid" x1="{L}" x2="{L + S}" y1="{Y(v):.1f}" y2="{Y(v):.1f}"/>'
+                 f'<text class="t2" x="{X(v):.1f}" y="{T + S + 16}" text-anchor="middle">{t * 10}%</text>'
+                 f'<text class="t2" x="{L - 8}" y="{Y(v) + 4:.1f}" text-anchor="end">{t * 10}%</text>')
+    s.append(f'<line class="axis" x1="{X(0)}" y1="{Y(0)}" x2="{X(1)}" y2="{Y(1)}" style="stroke-dasharray:4 4"/>'
+             f'<text class="t2" x="{L + S / 2}" y="{H - 8}" text-anchor="middle">cluster goodput</text>'
+             f'<text class="t2" transform="translate(16,{T + S / 2}) rotate(-90)" text-anchor="middle">simulator goodput</text>')
+    for pt in points:
+        if pt["arm"] not in arms:
+            continue
+        tip = (f"{NAMES[pt['arm']]}\ncluster {pt['cluster'] * 100:.1f}%  sim {pt['sim'] * 100:.1f}%\nprefill ×{pt['scale']:g}, "
+               f"layout {pt['layout']}, EPP {pt['epp']}\n{pt['file']}")
+        s.append(f'<g tabindex="0" data-tip="{e(tip)}"><circle class="ring" cx="{X(pt["cluster"]):.1f}" cy="{Y(pt["sim"]):.1f}" r="4.5" style="fill:{col(pt["arm"])}"/>'
+                 f'<circle class="hit" cx="{X(pt["cluster"]):.1f}" cy="{Y(pt["sim"]):.1f}" r="10"/></g>')
+    # side note: per-arm agreement
+    x0 = L + S + 40
+    s.append(f'<text class="ttl" x="{x0}" y="{T + 12}">sim − cluster (mean / worst)</text>')
+    for i, a in enumerate(arms):
+        ds = [pt["sim"] - pt["cluster"] for pt in points if pt["arm"] == a]
+        if not ds:
+            continue
+        y = T + 36 + i * 24
+        s.append(f'<line x1="{x0}" x2="{x0 + 14}" y1="{y - 4}" y2="{y - 4}" style="stroke:{col(a)};stroke-width:3"/>'
+                 f'<text x="{x0 + 22}" y="{y}">{e(NAMES[a])}: {statistics.mean(ds) * 100:+.1f} / {max(map(abs, ds)) * 100:.1f} pts (n={len(ds)})</text>')
+    s.append("</svg>")
+    return "".join(s)
+
+
+def card(title, sub, inner):
+    return f'<section class="card"><h2 style="margin-top:0">{e(title)}</h2><p class="sub" style="margin-bottom:8px">{sub}</p>{inner}</section>'
+
+
+def latest_sections(par_dir, iso_dir, sim_dir):
+    """Sections for the work after the original comparison: newest first. Missing inputs are skipped, not faked."""
+    out = []
+    # step 2
+    docs = [A.read(f) for f in sorted(glob.glob(str(pathlib.Path(par_dir) / "*.json*")))] if par_dir else []
+    if docs:
+        arms3 = [a for a in ("llmd-default", "ring-plain", "ring-lf1.25") if any(d["arm"] == a for d in docs)]
+        by = defaultdict(list)
+        for d in docs:
+            by[((d.get("emu_overrides") or {}).get("prefill_scale", 1), d["arm"])].append((d, A.summarize(d)))
+        scales = sorted({k[0] for k in by})
+        panels = [{"title": f"prefill cost ×{sc:g}", "fmt": f_pct, "xmax": 1.0,
+                   "data": {a: agg([s for _, s in by[(sc, a)]], lambda r: r["goodput"]) for a in arms3}} for sc in scales]
+        rows = []
+        for sc in scales:
+            for a in arms3:
+                for d, sm in sorted(by[(sc, a)], key=lambda x: x[0]["lane"]):
+                    sp = sm["epp_split"]
+                    rows.append([f"×{sc:g}", NAMES[a], d["lane"], f_pct(sm["goodput"]), f_pct(sm["hit_rate"]),
+                                 "one replica" if not sp or len(sp) < 2 or sp[1] == 0 else "split"])
+        out.append(card("Step 2: does the ranking survive a different cost model?",
+                        "Prefill (prompt-processing) cost per token at ×0.5, ×1 and ×2, at a fixed 20 req/s. Each experiment ran on all "
+                        "4 lanes (4 ring layouts), so dots are layouts. At ×0.5 every router passes; at ×2, 20 req/s is beyond every "
+                        "router's capacity, so the ordering there (unbounded ring least bad, because it keeps the most cache hits) says "
+                        "nothing about a sustainable load. Comparisons across cost settings need capacity at the SLO, not one fixed rate.",
+                        legend(arms3) + "<figure>" + hbar_panels(panels, arms3) +
+                        "<figcaption>Bars: mean of the 4 layouts; dots: individual runs. The llm-d default's 47.7% run at ×1 is the one where "
+                        "traffic split across the two EPP replicas.</figcaption></figure>" +
+                        table(["prefill", "arm", "lane", "goodput", "hit rate", "EPP replicas"], rows)))
+        # default split spread
+        d_split = [(d, sm) for (sc, a), v in by.items() if a == "llmd-default" and sc == 1 for d, sm in v]
+        trows = []
+        for d, sm in sorted(d_split, key=lambda x: x[0]["lane"]):
+            rs = [r for r in d["loadgen"]["requests"] if r.get("served_by")]
+            ppk = defaultdict(set)
+            for r in rs:
+                ppk[r["key"]].add(r["served_by"])
+            top = [k for k, _ in Counter(r["key"] for r in rs).most_common(10)]
+            hot = Counter(r["served_by"] for r in rs if r["key"] == 0)
+            sp = sm["epp_split"]
+            trows.append([d["lane"], "split" if sp and len(sp) > 1 and sp[1] > 0 else "one replica", f_pct(sm["goodput"]),
+                          f_pct(sm["hit_rate"]), f"{sum(len(ppk[k]) for k in top) / 10:.1f}", " / ".join(str(n) for _, n in hot.most_common())])
+        if trows:
+            out.append(card("Why the llm-d default collapses when traffic splits",
+                            "Same workload, prefill ×1. With both EPP replicas active, the default scorer spread its popular keys over "
+                            "almost every pod, so each pod caches the same prompts and the hit rate falls. Our simulator's model of the split "
+                            "(each replica keeping its own prefix map) predicts only 1.7 pods per key and ~96% goodput, so a halved map "
+                            "does not explain this by itself. Still under investigation.",
+                            '<div style="overflow-x:auto"><table><tr>' + "".join(f"<th>{c}</th>" for c in
+                            ["lane", "EPP replicas", "goodput", "hit rate", "pods per top-10 key", "hot-key requests per pod"]) + "</tr>"
+                            + "".join("<tr>" + "".join(f"<td>{e(str(c))}</td>" for c in r) + "</tr>" for r in trows) + "</table></div>"))
+    # layouts
+    sim_dir = pathlib.Path(sim_dir) if sim_dir else None
+    lay = []
+    if sim_dir:
+        for pol, label in LAYOUT_ROWS:
+            f = sim_dir / f"layouts-{pol}.json"
+            if f.exists():
+                lay.append((label, [r["goodput"] for r in json.loads(f.read_text())]))
+    if lay:
+        n = max(len(v) for _, v in lay)
+        out.append(card("The ring's result depends on the pod layout",
+                        f"Simulator, prefill ×1, 20 req/s: the same workload on {n} random sets of pod names (ring layouts). "
+                        "On the cluster, 4 lanes gave the unbounded ring 90.6–98.7%; across many layouts it ranges far wider, and "
+                        "collapses when the hot key's pod also attracts other popular keys. Bounding the load removes most of that tail; "
+                        "hot-key copies (plan step 4.2) trim it further. The llm-d default does not depend on pod names (single active EPP).",
+                        "<figure>" + dist_chart(lay) + "<figcaption>Faint dots: one layout each. Thick line: 10th–90th percentile. "
+                        "Tick and label: median. Higher is better.</figcaption></figure>" +
+                        table(["policy", "min", "p10", "median", "p90", "max", "mean"],
+                              [[l, f_pct(min(v)), f_pct(q(v, .1)), f_pct(statistics.median(v)), f_pct(q(v, .9)), f_pct(max(v)),
+                                f_pct(statistics.mean(v))] for l, v in lay])))
+    # validation
+    vf = sim_dir / "validation.json" if sim_dir else None
+    if vf and vf.exists():
+        pts = json.loads(vf.read_text())
+        varms = [a for a in ARMS if any(p["arm"] == a for p in pts)]
+        out.append(card("Can the simulator stand in for the cluster?",
+                        f"<code>sim/emusim.py</code> runs the same workload and routers on the emulator's own engine with a virtual clock "
+                        f"(~1.6 s per 120 s run). Each dot re-simulates one cluster run ({len(pts)} runs, all three prefill costs). Ring "
+                        "routers sit on the diagonal. The llm-d default matches when one EPP replica handles traffic, but not its collapsed "
+                        "split-traffic runs (dots far above the line), and random routing under overload is optimistic.",
+                        legend(varms) + "<figure>" + scatter_chart(pts, varms) + "</figure>" +
+                        table(["run", "arm", "prefill", "EPP", "cluster", "sim"],
+                              [[p["file"], NAMES[p["arm"]], f"×{p['scale']:g}", p["epp"], f_pct(p["cluster"]), f_pct(p["sim"])] for p in pts])))
+    # interference
+    iso = [A.read(f) for f in sorted(glob.glob(str(pathlib.Path(iso_dir) / "*" / "*.json*")))] if iso_dir else []
+    iso.sort(key=lambda d: (len(d.get("concurrent", {})) != 1, d["lane"]))   # the solo run first
+    if iso:
+        rows = []
+        for d in iso:
+            sm = A.summarize(d)
+            rows.append(["alone" if "/solo/" in str(d.get("_f", "")) or len(d.get("concurrent", {})) == 1 else "with 3 other lanes",
+                         d["lane"], f_pct(sm["goodput"]), f_s(sm["ttft"]["p50"]), f_s(sm["ttft"]["p95"]),
+                         f"{sm['tpot']['p50'] * 1000:.1f} ms", f"{sm['tpot']['p95'] * 1000:.1f} ms"])
+        out.append(card("Parallel lanes don't disturb each other",
+                        "Benchmarks now run on 4 isolated lanes at once (own emulator pods, endpoint picker and route behind the shared "
+                        "gateway). Check: the unbounded ring on lane a, alone and with the other three lanes loaded. The other lanes' "
+                        "results differ only because their pod names, and so their ring layouts, differ.",
+                        '<div style="overflow-x:auto"><table><tr>' + "".join(f"<th>{c}</th>" for c in
+                        ["run", "lane", "goodput", "TTFT p50", "TTFT p95", "TPOT p50", "TPOT p95"]) + "</tr>"
+                        + "".join("<tr>" + "".join(f"<td>{e(str(c))}</td>" for c in r) + "</tr>" for r in rows) + "</table></div>"))
+    return "".join(out)
+
+
 def sim_rows():
     from sim.sim1 import run
     out = []
@@ -237,7 +425,7 @@ def sim_rows():
     return out
 
 
-def build(r20, r14, notes=""):
+def build(r20, r14, notes="", latest=""):
     g20 = A.by_arm(r20, ARMS)
     g14 = A.by_arm(r14, ARMS)
     arms = list(g20)
@@ -318,8 +506,10 @@ def build(r20, r14, notes=""):
             + "".join(f"<th>{c}</th>" for c in ["arm", "run", "goodput", "hit rate", "EPP replicas"]) + "</tr>"
             + "".join("<tr>" + "".join(f"<td>{e(str(c))}</td>" for c in r) + "</tr>" for r in runrows) + "</table></div></section>")
 
-    sims = ""
+    sims = ""   # sim1 (abstract units) is retired for policy ranking; sim/emusim.py replaces it (see latest sections)
     try:
+        if True:
+            raise RuntimeError("sim1 comparison retired")
         sr = dict(sim_rows())
         sims = ('<section class="card"><h2 style="margin-top:0">Simulator vs cluster</h2><p class="sub">The repo’s discrete-event simulator (<code>sim1</code>, abstract time units, its own SLO) next to the cluster result for the same router settings. '
                 'Magnitudes are not comparable; compare the ordering.</p><table><tr><th>arm</th><th>sim1 goodput</th><th>cluster goodput</th></tr>'
@@ -331,7 +521,7 @@ def build(r20, r14, notes=""):
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Router comparison on a KServe-style LLM serving path</title><style>{CSS}</style></head><body><div class="viz"><main>
 <h1>Which router keeps goodput up?</h1><p class="sub">Random, llm-d default scorers, plain consistent hashing and bounded-load consistent hashing, behind a real gateway and endpoint picker.</p>
-{notes}{body}{full}{runs}{sims}
+{notes}{latest}<h2>Original comparison (one ring layout, prefill ×1)</h2><p class="sub">The first benchmark: every router on the same 4 pods and the same seed, before the lanes and the simulator existed.</p>{body}{full}{runs}{sims}
 </main></div><div id="tip" role="tooltip"></div><script>{JS}</script></body></html>"""
 
 
@@ -340,13 +530,16 @@ def main():
     ap.add_argument("--r20", default="results/bench/r20")
     ap.add_argument("--r14", default="results/bench/r14")
     ap.add_argument("--notes", default="bench/report_notes.html")
+    ap.add_argument("--par", default="results/bench/par")
+    ap.add_argument("--iso", default="results/bench/iso")
+    ap.add_argument("--sim", default="results/sim")
     ap.add_argument("--out", default="docs/index.html")
     a = ap.parse_args()
     r20, r14 = A.load_dir(a.r20), (A.load_dir(a.r14) if pathlib.Path(a.r14).exists() else [])
     notes = pathlib.Path(a.notes).read_text() if pathlib.Path(a.notes).exists() else ""
     out = pathlib.Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(build(r20, r14, notes))
+    out.write_text(build(r20, r14, notes, latest_sections(a.par, a.iso, a.sim)))
     summ = pathlib.Path(a.r20).parent / "summary.json"
     summ.write_text(json.dumps({"r20": r20, "r14": r14}, indent=1))
     print(f"wrote {out} ({out.stat().st_size // 1024} KB) and {summ}")
