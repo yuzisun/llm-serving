@@ -1,14 +1,62 @@
 # Plan: beat the llm-d default scorers on goodput
 
-Status: plan only, nothing implemented. Written 2026-12-12 from the router comparison runs, revised the same day after
-reviewing the final data. Harness and report: `bench/`, page at `docs/index.html` (PR #21). Raw run data is kept locally,
+Status: steps 1 and 2 done; step 4.2 screened in the simulator. Written 2026-12-12 from the router comparison runs,
+revised the same day after reviewing the final data, and again after step 2 (section "Results after step 2"). Harness and report: `bench/`, page at `docs/index.html` (PR #21). Raw run data is kept locally,
 not committed.
 
 All numbers come from **emulated workers with uncalibrated placeholder timings**. They describe gateway/EPP/router behaviour
 under that cost model, not GPU performance. The project has no GPU, so there will be no hardware calibration
 (`docs/PLAN.md` Revision 6): results have to hold across a range of cost parameters instead.
 
-## Where we stand (20 req/s, 4 emulator pods, 2 EPP replicas, same seed and pod names in every run)
+## Results after step 2 (2026-12-12)
+
+### Step 2: prefill cost ×0.5 / ×1 / ×2 at a fixed 20 req/s, 4 lanes (ring layouts), 36 runs
+Goodput per run (one run per lane; TPOT ≤ 100 ms):
+
+| prefill cost | llm-d default | ring, unbounded | bounded ×1.25 |
+|---|---|---|---|
+| ×0.5 | 100, 100, 100, 100 | 100, 100, 100, 100 | 100, 100, 100, 100 |
+| ×1 | **47.7** (split), 99.0, 100, 99.5 | 90.8, 96.0, 98.7, 97.4 | 92.6, 84.5, 90.7, 87.0 |
+| ×2 | 0, 0, 0, 0 | 14.6, 4.9, 22.8, 15.3 | 0.5, 0.1, 0.0, 0.0 |
+
+- **A fixed rate only discriminates near the knee.** At ×0.5 everything passes; at ×2, 20 req/s is beyond every arm's
+  capacity. The ordering does flip at ×2 (the unbounded ring keeps the highest hit rate, so it does the least prefill work),
+  but every arm fails, so that says nothing about goodput at a sustainable load. **Comparisons across cost parameters have
+  to be capacity at SLO per setting (step 5), not one fixed rate.**
+- At ×1 the default in single-EPP mode (99.0–100%) still beats every ring layout (90.8–98.7%).
+- The default collapsed again when traffic split across EPP replicas (47.7%, hit rate 62%). In that run its 10 most popular
+  keys were each served by 3.9 of the 4 pods (the hot key spread 147/159/104/149), against 1.2 pods per key in single-EPP
+  mode. The simulator's model of the split (each replica with its own prefix index, random request assignment) predicts
+  only 1.7 pods per key and ~96% goodput, so **a halved prefix map does not explain the collapse by itself**. Something in
+  the real EPP spreads popular keys; next step is to log per-pod scores in a split run (this does not need the on-hold
+  single-replica experiment).
+
+### Offline simulator (`sim/emusim.py`), validated
+Same workload and policies on `emulator/model.py` engines with a virtual clock (~1.6 s per 120 s run). Against 72 cluster
+runs: ring arms within ±1 point on average at all three prefill costs, including the overloaded ×2 runs (unbounded: 14.0 /
+4.4 / 22.9 / 14.9% vs 14.6 / 4.9 / 22.8 / 15.3% on the cluster). The default matches in single-EPP mode only; random under
+overload is optimistic.
+
+### Ring layout dominates the ring's result (200 random pod layouts, ×1, 20 req/s, simulator)
+
+| policy | min | p10 | median | mean |
+|---|---|---|---|---|
+| ring, unbounded | 37.0 | 66.4 | 91.4 | 85.7 |
+| bounded ×2.0 | 63.3 | 88.1 | 94.2 | 93.3 |
+| bounded ×1.25 | 74.8 | 83.8 | 89.6 | 89.0 |
+| hot-key copies α=3 + ×2.0 (step 4.2) | 78.8 | 90.2 | 95.0 | 94.3 |
+| llm-d default, single EPP | 99.4 on every layout | | | |
+
+- The unbounded ring collapses when the hot key's pod also attracts other popular keys (busiest pod > 55% of traffic:
+  median 58%). The cluster's single-layout runs hid this, and with it the value of bounding: across layouts, ×2.0 raises
+  the mean by 7.6 points and the 45 layouts below 80% recover from a median of 67% to 92%.
+- **Step 4.2 (hot-key copies, `router/hotkey.py`)** mainly protects against bad layouts (worst 63 → 79%, p10 88 → 90%),
+  but adds only ~1 point on average over ×2.0 and is not better on every layout.
+- **The remaining gap to the default (~5 points) is not about the hot key.** The ring places every other key by hash,
+  ignoring load (pod traffic ~1.5× uneven); the default places a new key on the least-loaded pod and then sticks to it.
+  That points at steps 4.1 and 4.3 (load-aware placement) as the larger levers.
+
+## Where we stood before step 2 (20 req/s, 4 emulator pods, 2 EPP replicas, same seed and pod names in every run)
 
 | arm | runs | goodput per run (EPP replicas that got traffic) | mean | hit rate |
 |---|---|---|---|---|
@@ -89,7 +137,7 @@ sets `updated` before returning the joined error). The errors come from metrics 
 - Plugin: count whether the spill destination already held the prompt (spill hit / spill miss).
 - Driver: records requests per EPP replica (done).
 
-### Step 2: emulator sensitivity check (pulled forward; ~18 runs, ~1 hour)
+### Step 2: emulator sensitivity check — done (results above)
 Re-run llm-d default, unbounded ring and ×1.25 with the prefill cost per token at ×0.5 and ×2. Report at TPOT 100/150/200 ms.
 **If the ordering flips, the default-vs-ring gap is cost-model dependent: report it that way, and judge every plugin change
 across the same ×0.5–×2 range rather than at one setting.** Ring layout also varies: on 4 lanes with the same seed, the
@@ -100,14 +148,15 @@ Arms: prefix-only, prefix+queue, prefix+KV, full default. This can't be read at 
 16-point swing would swamp any per-signal effect. Needs the single active EPP (1 replica, or leader election). On hold
 since 2026-12-12.
 
-### Step 4: plugin changes, one A/B each, in this order
+### Step 4: plugin changes — screen in the simulator across layouts first, then A/B the best on the cluster lanes
 1. **Ring as a scorer, not a filter.** Home pod scores 1, falling with clockwise distance, combined with the stock KV and queue
    scorers through `max-score-picker`. Its inputs are the ring (identical on every replica) and scraped pod metrics (the same
    for every replica), so it holds up under both topologies. Mostly config plus a small adapter; this is the E5
    "weighted-scorer" arm in `docs/PLAN.md`.
-2. **Deterministic hot-key copies.** A key taking more than its share of traffic gets r consecutive ring homes (r from its
-   observed rate), and requests pick the least-loaded among them. This is replication with bounded loads, and it keeps
-   placement derivable from the ring alone, so replicas still agree.
+2. **Deterministic hot-key copies — prototyped and screened** (`router/hotkey.py`, policy `hot-a<α>-lf<f>` in the simulator).
+   A key's decayed share of requests gives it r = ⌈α·share·N⌉ consecutive ring homes; a request takes the least-loaded.
+   Result above: tail protection, ~1 point on average. Go port and cluster A/B deferred until 4.1/4.3 are screened, so the
+   cluster time goes to the best combination.
 3. **Cost-weighted load, preferring scraped KV usage** over our own in-flight counts, which are a half view when traffic
    splits (Finding 3).
 4. **Cache-aware spill** (record which pods recently served each key; prefer them on overflow). Last, because a per-replica
@@ -125,10 +174,16 @@ since 2026-12-12.
 - Fixed before running: "beats" = higher capacity at ≥ 95% goodput, by more than the spread between repeats, in ≥ 2 regimes,
   and no worse in the others.
 
+### Also next
+- Find each arm's capacity at ≥ 95% goodput per prefill cost with the simulator, then confirm only near the knees on the
+  lanes (ring arms; the default in single-EPP mode where the simulator matches).
+- Log the default's per-pod scores in a split run to find what spreads its popular keys.
+- E1/E2 disruption runs (`bench/chaos.py`).
+
 ### Later
 - Compare against llm-d's `precise-prefix-cache-producer`, which tracks real pod cache state from vLLM KV events, so its map
   is the same on every EPP replica. Needs KV events, which the emulator doesn't emit.
-- Give `sim1` a prefill/decode cost model, or retire it for policy ranking (Finding 4).
+- ~~Give `sim1` a cost model~~: replaced by `sim/emusim.py` (validated above). Don't use `sim1` to rank policies.
 
 ## On hold
 - Single-EPP rerun of the default and ring arms (requested 2026-12-12). Blocks step 3.

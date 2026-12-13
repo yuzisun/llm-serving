@@ -20,6 +20,7 @@ import glob
 import heapq
 import json
 import random
+import re
 import statistics
 from dataclasses import replace
 
@@ -28,18 +29,29 @@ from bench.loadgen import key_prefix, schedule
 from emulator.model import Engine, Params, block_hashes, tokenize
 from emulator.server import load_params, CAL
 from router.bounded import BoundedLoadRouter
+from router.hotkey import HotKeyRouter
 
 POLICIES = {"random": None, "llmd-default": None, "ring-plain": 1e6, "ring-lf2.0": 2.0, "ring-lf1.25": 1.25,
             "ring-lf1.1": 1.1}
 
 
-class Ring:
-    """bounded-load-ch: one BoundedLoadRouter per EPP replica (local counters), shared node ids."""
+def parse_hot(policy):
+    """'hot-a2-lf2.0' -> (alpha 2.0, load factor 2.0); None for other policies."""
+    m = re.fullmatch(r"hot-a([0-9.]+)-lf([0-9.e+]+)", policy)
+    return (float(m.group(1)), float(m.group(2))) if m else None
 
-    def __init__(self, pods, load_factor, n_epp):
+
+def known(policy):
+    return policy in POLICIES or parse_hot(policy) is not None
+
+
+class Ring:
+    """bounded-load-ch: one router per EPP replica (local counters), shared node ids."""
+
+    def __init__(self, pods, load_factor, n_epp, make=None):
         self.r = []
         for _ in range(n_epp):
-            r = BoundedLoadRouter(vnodes=100, load_factor=load_factor)
+            r = make() if make else BoundedLoadRouter(vnodes=100, load_factor=load_factor)
             for p in pods:
                 r.add_node(f"default/{p}-rank-0")
             self.r.append(r)
@@ -110,13 +122,16 @@ class Sim:
         self.engines = {p: Engine(params) for p in self.pods}
         self.rng = random.Random(seed + 1)
         self.n_epp, self.epp_mode = n_epp, epp_mode
-        lf = POLICIES[policy]
-        if policy == "random":
+        hot = parse_hot(policy)
+        if hot:
+            self.policy = Ring(self.pods, None, n_epp,
+                               make=lambda: HotKeyRouter(vnodes=100, alpha=hot[0], load_factor=hot[1]))
+        elif policy == "random":
             self.policy = Random(self.pods, self.rng)
         elif policy == "llmd-default":
             self.policy = LlmdDefault(self.pods, n_epp, self.rng)
         else:
-            self.policy = Ring(self.pods, lf, n_epp)
+            self.policy = Ring(self.pods, POLICIES[policy], n_epp)
         self.name, self.rate, self.duration, self.seed = policy, rate, duration, seed
         self.sched = schedule(keys, hot_share, zipf, rate, duration, seed)
         self.prompt_chars, self.max_tokens, self.key_bytes = prompt_chars, max_tokens, key_bytes
@@ -285,12 +300,12 @@ def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
     r = sp.add_parser("run")
-    r.add_argument("--policy", default="ring-plain", choices=list(POLICIES))
+    r.add_argument("--policy", default="ring-plain", type=lambda x: x if known(x) else (_ for _ in ()).throw(argparse.ArgumentTypeError(x)))
     r.add_argument("--pods", default="emu-a-0,emu-a-1,emu-a-2,emu-a-3")
     v = sp.add_parser("validate")
     v.add_argument("globs", nargs="*", default=["results/bench/**/*.json*"])
     l = sp.add_parser("layouts")
-    l.add_argument("--policy", default="ring-plain", choices=list(POLICIES))
+    l.add_argument("--policy", default="ring-plain", type=lambda x: x if known(x) else (_ for _ in ()).throw(argparse.ArgumentTypeError(x)))
     l.add_argument("--n", type=int, default=200)
     l.add_argument("--layout-seed", type=int, default=0)
     l.add_argument("--out")
