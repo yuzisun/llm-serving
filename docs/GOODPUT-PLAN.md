@@ -1,94 +1,131 @@
 # Plan: beat the llm-d default scorers on goodput
 
-Status: plan only, nothing implemented. Written 2026-12-12 from the router comparison runs
-(`bench/`; raw run data is kept locally, not committed; harness and report in PR #21).
-All numbers below come from **emulated workers with uncalibrated placeholder timings**. They describe
-gateway/EPP/router behaviour under that cost model, not L4 performance.
+Status: plan only, nothing implemented. Written 2026-12-12 from the router comparison runs, revised the same day after
+reviewing the final data. Harness and report: `bench/`, page at `docs/index.html` (PR #21). Raw run data is kept locally,
+not committed.
 
-## Where we stand (20 req/s, 4 emulator pods, 2 EPP replicas, same seed per run)
+All numbers come from **emulated workers with uncalibrated placeholder timings**. They describe gateway/EPP/router behaviour
+under that cost model, not L4 performance.
 
-| arm | runs | goodput | hit rate | notes |
+## Where we stand (20 req/s, 4 emulator pods, 2 EPP replicas, same seed and pod names in every run)
+
+| arm | runs | goodput per run (EPP replicas that got traffic) | mean | hit rate |
 |---|---|---|---|---|
-| llm-d default (queue 2, kv 2, prefix 3) | 5 | 99.3, 99.5 / 82.8, 81.4, 82.3 | 79% / 66% | two clusters, nothing in between |
-| ring, unbounded | 3 | 91.1, 91.3, 91.2 | 79% | same with or without the replica split |
-| bounded ×1.25 | 3 | 91.6, 91.1, 89.8 | 69% | spill ≈ 24% |
-| bounded ×2.0 | 2 | 91.3, 92.4 | 75% | spill ≈ 7% |
-| bounded ×1.1 | 2 | 74.9, 82.9 | 64% | over-tight bound |
-| random | 2 | 1.5, 4.6 | 57% | |
+| llm-d default (queue 2, kv 2, prefix 3) | 5 | 99.3, 99.5 / 82.8, 81.4, 82.3 (not recorded) | 89.1% | 79% / 66% |
+| ring, unbounded | 4 | 91.1 (one), 91.3 (split), 91.2 (split), 91.4 (one) | 91.3% | 79% |
+| bounded ×2.0 | 2 | 91.3 (one), 92.4 (split) | 91.9% | 75% |
+| bounded ×1.25 | 4 | 91.6 (split), 91.1 (split), 89.8 (one), 86.6 (one) | 89.8% | 69% |
+| bounded ×1.1 | 2 | 74.9 (one), 82.9 (split) | 78.9% | 64% |
+| random | 2 | 1.5, 4.6 (not recorded) | 3.1% | 57% |
 
 At 14 req/s, default, unbounded ring and ×1.25 are all at 99.8–99.9%. Random is at 84%.
 
-Goodput = HTTP 200, stream finished, TTFT ≤ 2 s and mean TPOT ≤ 100 ms (fixed in `bench/PREREGISTERED.md`).
+Goodput (primary, fixed in `bench/PREREGISTERED.md`): HTTP 200, stream finished, TTFT ≤ 2 s and mean TPOT ≤ 100 ms.
 
-## Finding 1: the ring loses on TPOT, driven by where cache misses land
+### The gap depends on the TPOT threshold
+Re-scoring the same runs (mean / worst run):
 
-- Ring arms fail on **TPOT** (8% of requests), almost never on TTFT. The default fails on neither in its good runs.
-- Mechanism (emulator, `emulator/model.py` step time): a miss re-processes a ~3,200-token prompt in chunks of up to
-  2,048 tokens. That makes two slow steps, and **every request decoding on that pod stalls** through them. TPOT failures
-  concentrate on pods taking many misses. Under ×1.25, one pod ran at a 51% hit rate while the others were at 71–74%.
-- Our load signal is **in-flight request count**: a cache hit and a cache miss both count 1, so the cap can't see that one
-  pod is doing far more prompt processing.
-- Spills are **cache-blind**: overflow goes to the next pod clockwise, which usually lacks the prompt. ×1.25 spilled about 24%
-  and lost 10 points of hit rate (79% → 69%), so the better balance was paid for with more misses. Net effect was about zero.
-- The default's prefix scorer scores pods by how much of the prompt they're believed to hold. When a popular prompt lands on a
-  second pod, later requests for it hit there too, so popular prompts copy themselves across pods. Combined with live queue/KV
-  load, it gets the ring's hit rate (79%) with cost-aware balance.
+| arm | TPOT ≤ 100 ms | ≤ 150 ms | ≤ 200 ms |
+|---|---|---|---|
+| llm-d default | 89.1 / 81.4% | 98.0 / 96.2% | 99.9 / 99.6% |
+| ring, unbounded | 91.3 / 91.1% | 97.1 / 97.0% | 99.5 / 99.4% |
+| bounded ×1.25 | 89.8 / 86.6% | 97.0 / 94.2% | 98.7 / 97.3% |
+| bounded ×1.1 | 78.9 / 74.9% | 91.1 / 86.6% | 94.6 / 91.4% |
 
-## Finding 2: the default scorers are bimodal because of the EPP replica split
+At 150 ms the default leads the unbounded ring by 0.9 points on average, while the ring's worst run beats the default's.
+The whole difference is a TPOT tail between 100 and 150 ms, which is where the uncalibrated prefill constant acts.
+**Treat the gap as fragile until the emulator check (step 2) and the L4 calibration.**
 
+## Findings
+
+### 1. The ring loses on TPOT, driven by where cache misses land (supported; partly single-run evidence)
+- Ring arms fail on **TPOT** (≈ 8% of requests in the first runs), almost never on TTFT.
+- Mechanism (emulator, `emulator/model.py` step time): a miss re-processes a ~3,200-token prompt in chunks of up to 2,048
+  tokens. That makes two slow steps, and every request decoding on that pod stalls through them. In the first ×1.25 run, one
+  pod ran at a 51% hit rate while the others were at 71–74%.
+- Our load signal is **in-flight request count**, so a hit and a miss both count 1 and the cap can't see the extra work.
+- Spills are **cache-blind**: overflow goes to the next pod clockwise, which usually lacks the prompt. ×1.25 spilled ≈ 24% and
+  lost 10 points of hit rate (79% → 69%).
+- **Hypothesis, not yet tested:** the default gets the ring's hit rate and also balances by cost, through the prefix map
+  copying popular prompts across pods and through live KV usage. Step 3's ablation tests this.
+
+### 2. The default scorers are bimodal, probably because of the EPP replica split (strong hypothesis)
 - Envoy reaches the EPP over long-lived gRPC connections via a ClusterIP Service, which balances *connections*. After each
-  EPP restart, Envoy sends all requests to one replica or splits them about 50/50. In ring runs the split happened in 8 of 12
-  runs (now measured with `llm_d_epp_fairness_id_resolved_total`).
-- The default prefix scorer's map is **per replica and built from its own routing decisions**. Split traffic means each map
-  sees half the requests, so prompts get cached on extra pods and hit rate falls 79% → 66%. The result is ~82% goodput, plus a
-  slow warm-up because each map learns separately.
-- The ring's placement is a pure function of (key, pod set): both replicas agree without sharing state. The unbounded ring was
-  91.2% with a split and 91.1% without one.
-- Upstream runs one active EPP (leader election) for this reason. **Fair single-EPP comparison: default ≈ 99.4% vs ring ≈ 91%.**
-  With several active EPPs or after a failover, the ring's statelessness is an advantage.
-- Corrected along the way: `llm_d_epp_datalayer_extract_errors_total` equals the poll count, but queue/running/KV values are
-  still stored (`extractor.go` sets `updated` before returning the joined error). The errors come from metrics the emulator
-  doesn't expose, such as `vllm:cache_config_info`. The queue and KV scorers did get data.
+  EPP restart, Envoy sent all requests to one replica or split them about 50/50. **Measured in ring runs: split in 8 of 14.**
+- The default prefix map is per replica and built from its own routing decisions. With a split, each map sees half the
+  traffic, which fits the hit rate dropping 79% → 66% and goodput ~82%.
+- **Not measured for the default runs.** None of the 5 recorded requests per replica. The only direct reading (one replica
+  handled all requests, just after the 99.5% run) was not saved. The evidence is the clean hit-rate clusters, the split seen in
+  ring runs, and the mechanism. The 1-replica rerun would settle it (on hold).
+- The ring's placement depends only on (key, pod set), so both replicas agree: the unbounded ring scored the same with or
+  without a split.
+- Upstream runs a single active EPP for stateful scorers. Likely fair single-EPP comparison: default ≈ 99.4% vs ring ≈ 91%.
 
-## Plan
+### 3. The bound hurts more when one replica takes all traffic (suggestive, 2 runs per side)
+×1.25: 89.8 and 86.6% on one replica vs 91.6 and 91.1% split. ×1.1: 74.9% vs 82.9%. A split gives each replica a half view of
+load, which loosens the cap. So in the fair single-EPP topology, bounding costs more, and **every load-aware change must be
+evaluated per topology.**
+
+### 4. The simulator disagrees with the cluster
+`sim1` ranks bounded ×1.25 (97.9%) far above the unbounded ring (63.8%). It has no prefill stall or decode slowdown, so it
+cannot model Finding 1. Don't use it to rank policies until it has a cost model.
+
+### 5. Every run used one ring layout
+All runs shared the workload seed and the same 4 emulator pod names, and the ring's key-to-pod layout depends on the names.
+The ring's 91% and its 1.26× imbalance may reflect a lucky or unlucky layout.
+
+### Corrected along the way
+`llm_d_epp_datalayer_extract_errors_total` equals the poll count, but queue/running/KV values are still stored (`extractor.go`
+sets `updated` before returning the joined error). The errors come from metrics the emulator doesn't expose, such as
+`vllm:cache_config_info`. The queue and KV scorers did get data.
+
+## Plan (revised order: cheap checks before plugin work)
 
 ### Step 1: per-request instrumentation (small; confirms or kills Finding 1)
-- Emulator: response headers `x-served-by` and `x-cached-tokens`. Loadgen records them.
-- Plugin: count whether the spill destination already held the prompt (spill hit / spill miss).
+- Emulator: response headers `x-served-by` and `x-cached-tokens`; loadgen records them.
+- Emulator: per-pod prefill-token counter, so TPOT stalls can be tied to the misses that caused them.
 - Emulator: expose `vllm:cache_config_info` so EPP extract errors read 0 and stay meaningful.
-- Driver: keep recording requests per EPP replica (done).
+- Plugin: count whether the spill destination already held the prompt (spill hit / spill miss).
+- Driver: records requests per EPP replica (done).
 
-### Step 2: ablate the default (config only)
-Arms: prefix-only, prefix+queue, prefix+KV, full default. This shows which signal earns the goodput, and therefore what to borrow.
+### Step 2: emulator sensitivity check (pulled forward; ~18 runs, ~1 hour)
+Re-run llm-d default, unbounded ring and ×1.25 with the prefill cost per token at ×0.5 and ×2. Report at TPOT 100/150/200 ms.
+**If the ordering flips, pause plugin work until the L4 calibration (E0).**
 
-### Step 3: plugin changes, one A/B each, cheapest first
-1. **Ring as a scorer, not a filter.** Home pod scores 1, falling with clockwise distance, combined with the stock KV and
-   queue scorers through `max-score-picker`. Keeps consistent placement and adds live, cost-aware load.
-   Mostly config plus a small adapter. This is the E5 "weighted-scorer" arm in `docs/PLAN.md`.
-2. **Cache-aware spill.** Track which pods recently served each key (bounded LRU, from our own decisions; identical across
-   replicas only if derived from ring state, so prefer deterministic replica sets, see 4). On overflow, prefer one of those
-   pods if it's under the cap, before the clockwise neighbour.
-3. **Cost-weighted load.** Weight each in-flight request by its expected uncached prompt tokens (≈ 0 on a pod believed to
-   hold the prompt) plus a decode weight. Or blend in scraped KV usage. Apply the cap to that weighted load.
-4. **Deterministic hot-key copies.** A key taking more than its share of traffic gets r consecutive ring homes
-   (r from its observed rate), and requests pick the least-loaded among them. This is replication with bounded loads. It keeps the
-   ring's stateless agreement across EPP replicas, which a learned prefix map loses.
+### Step 3: ablate the default (config only) — blocked on the 1-replica hold
+Arms: prefix-only, prefix+queue, prefix+KV, full default. This can't be read at 2 replicas while the split is uncontrolled: the
+16-point swing would swamp any per-signal effect. Needs the single active EPP (1 replica, or leader election). On hold
+since 2026-12-12.
 
-### Step 4: make "beat" measurable
-- At 20 req/s the default is at its ceiling (~99%) in its good mode, so goodput at one rate can't show a win. **Headline metric:
-  the highest request rate each arm sustains at ≥ 95% goodput.** Measure with a rate sweep at 16, 20, 24, 28 and 32 req/s,
-  ≥ 3 repeats each.
-- Run both EPP topologies and report each: **single active EPP** (the default's fair setup) and **two active EPPs**.
-- Workload variants: hot share 0 / 25 / 50%; 1,000 keys (working set larger than the cache); bursty arrivals.
-- Structural scenarios: EPP failover mid-run (standby map cold vs ring), pod scale-up/removal (the `sim1` scenario).
+### Step 4: plugin changes, one A/B each, in this order
+1. **Ring as a scorer, not a filter.** Home pod scores 1, falling with clockwise distance, combined with the stock KV and queue
+   scorers through `max-score-picker`. Its inputs are the ring (identical on every replica) and scraped pod metrics (the same
+   for every replica), so it holds up under both topologies. Mostly config plus a small adapter; this is the E5
+   "weighted-scorer" arm in `docs/PLAN.md`.
+2. **Deterministic hot-key copies.** A key taking more than its share of traffic gets r consecutive ring homes (r from its
+   observed rate), and requests pick the least-loaded among them. This is replication with bounded loads, and it keeps
+   placement derivable from the ring alone, so replicas still agree.
+3. **Cost-weighted load, preferring scraped KV usage** over our own in-flight counts, which are a half view when traffic
+   splits (Finding 3).
+4. **Cache-aware spill** (record which pods recently served each key; prefer them on overflow). Last, because a per-replica
+   record of past decisions brings back the weakness that hurts the default (Finding 2).
+
+### Step 5: make "beat" measurable
+- At 20 req/s the default is near its ceiling in its good mode. **Headline metric: the highest request rate each arm sustains
+  at ≥ 95% goodput.**
+- **Primary SLO stays TPOT ≤ 100 ms** (chosen before these results). Report 150 and 200 ms as sensitivity on every chart.
+- **Staged budget.** The full matrix (5 arms × 5 rates × 3 repeats × 2 topologies × 4 workloads ≈ 600 runs, ~30 h) is too big.
+  Stage 1: rate sweep (16–32 req/s) for 2–3 finalists on the main workload, single active EPP. Stage 2: the same finalists with
+  two active EPPs. Stage 3: workload variants (hot share 0/50%, 1,000 keys, bursty) only near each arm's knee.
+- **Vary workload seeds and recreate emulator pods across repeats** (Finding 5).
+- Structural scenarios: EPP failover mid-run (standby prefix map cold vs ring), pod scale-up/removal.
 - Fixed before running: "beats" = higher capacity at ≥ 95% goodput, by more than the spread between repeats, in ≥ 2 regimes,
   and no worse in the others.
 
-### Step 5: guard against an emulator artifact
-- The gap rests on one constant, the prompt-processing cost per token. Re-run the top arms with it at ×0.5 and ×2.
-  If the ranking flips, the conclusion waits for the L4 calibration (E0).
-- Strongest default to compare against eventually: llm-d's `precise-prefix-cache-producer`, which tracks real pod cache
-  state from vLLM KV events, so its map is the same on every EPP replica. Needs KV events, which the emulator doesn't emit.
+### Later
+- Compare against llm-d's `precise-prefix-cache-producer`, which tracks real pod cache state from vLLM KV events, so its map
+  is the same on every EPP replica. Needs KV events, which the emulator doesn't emit.
+- Give `sim1` a prefill/decode cost model, or retire it for policy ranking (Finding 4).
 
 ## On hold
-- Single-EPP rerun of the default and ring arms (requested hold, 2026-12-12).
+- Single-EPP rerun of the default and ring arms (requested 2026-12-12). Blocks step 3.
