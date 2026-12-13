@@ -1,0 +1,42 @@
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+# llm-d default scorers (queue 2 / KV 2 / prefix 3), with the prefix score from KV-cache events (precise prefix cache)
+# instead of the per-replica index of past picks. Emulators publish events on :5557 and serve /v1/*/render.
+plugins:
+- type: token-producer
+  parameters:
+    modelName: m                  # = the loadgen's request model; block keys are seeded with it
+    vllm:
+      endpointDiscovery: {}       # render on the workers' inference port
+- type: endpoint-notification-source
+- type: precise-prefix-cache-producer
+  parameters:
+    tokenProcessorConfig:
+      blockSizeTokens: 16         # = emulator block_size
+- type: queue-scorer
+- type: kv-cache-utilization-scorer
+- type: prefix-cache-scorer
+  parameters:
+    prefixMatchInfoProducerName: precise-prefix-cache-producer
+- type: max-score-picker
+- type: metrics-data-source
+  parameters: {scheme: "http", path: "/metrics", insecureSkipVerify: true}
+- type: core-metrics-extractor
+dataLayer:
+  sources:
+  - pluginRef: metrics-data-source
+    extractors:
+    - pluginRef: core-metrics-extractor
+  - pluginRef: endpoint-notification-source
+    extractors:
+    - pluginRef: precise-prefix-cache-producer
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: queue-scorer
+    weight: 2
+  - pluginRef: kv-cache-utilization-scorer
+    weight: 2
+  - pluginRef: prefix-cache-scorer
+    weight: 3
+  - pluginRef: max-score-picker

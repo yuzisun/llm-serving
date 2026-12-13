@@ -15,8 +15,8 @@ import subprocess
 from .run_arms import ARMS
 
 REG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving"
-EMU_IMAGE = f"{REG}/vllm-emulator:v4"
-EPP_IMAGE = f"{REG}/llm-serving-epp:v0"
+EMU_IMAGE = f"{REG}/vllm-emulator:v5"   # v5: KV-cache events + /render
+EPP_IMAGE = f"{REG}/llm-serving-epp:v2"   # v2: + kv-sticky-scorer
 HEADER = "x-bench-lane"
 
 
@@ -48,8 +48,8 @@ spec:
       - name: emulator
         image: {EMU_IMAGE}
         args: [--startup-s, "0"]
-        env: [{{name: POD_NAME, valueFrom: {{fieldRef: {{fieldPath: metadata.name}}}}}}]
-        ports: [{{name: http, containerPort: 8000}}]
+        env: [{{name: POD_NAME, valueFrom: {{fieldRef: {{fieldPath: metadata.name}}}}}}, {{name: EMU_KV_EVENTS_PORT, value: "5557"}}]
+        ports: [{{name: http, containerPort: 8000}}, {{name: kv-events, containerPort: 5557}}]
         resources: {{requests: {{cpu: "1", memory: 512Mi}}, limits: {{memory: 512Mi}}}}
         readinessProbe: {{httpGet: {{path: /ready, port: http}}, periodSeconds: 5}}
         livenessProbe: {{httpGet: {{path: /health, port: http}}, periodSeconds: 20, failureThreshold: 6}}

@@ -234,7 +234,12 @@ func equal(a, b []string) bool {
 // keyOf derives the request's cache key: the explicit header, else the leading bytes of the
 // prompt (chat messages in order, or the completion prompt), plus any cache salt.
 func (p *Plugin) keyOf(req *fwksched.InferenceRequest) string {
-	if v := req.Headers[p.keyHeader]; v != "" {
+	return KeyOf(req, p.keyHeader, p.keyBytes)
+}
+
+// KeyOf is keyOf for other plugins: header (lower-case name) if set, else the leading keyBytes of the prompt.
+func KeyOf(req *fwksched.InferenceRequest, keyHeader string, keyBytes int) string {
+	if v := req.Headers[keyHeader]; v != "" {
 		return v
 	}
 	if req.Body == nil {
@@ -250,7 +255,7 @@ func (p *Plugin) keyOf(req *fwksched.InferenceRequest) string {
 			b.WriteByte(':')
 			b.WriteString(m.Content.PlainText())
 			b.WriteByte('\n')
-			if b.Len() >= p.keyBytes {
+			if b.Len() >= keyBytes {
 				break
 			}
 		}
@@ -261,8 +266,8 @@ func (p *Plugin) keyOf(req *fwksched.InferenceRequest) string {
 		return ""
 	}
 	s := b.String()
-	if len(s) > p.keyBytes {
-		s = s[:p.keyBytes]
+	if len(s) > keyBytes {
+		s = s[:keyBytes]
 	}
 	if s == "" {
 		return ""

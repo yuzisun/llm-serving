@@ -10,6 +10,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 
 	"github.com/yuzisun/llm-serving/epp-plugin/blch"
+	"github.com/yuzisun/llm-serving/epp-plugin/kvsticky"
 	"github.com/yuzisun/llm-serving/epp-plugin/probe"
 )
 
@@ -17,6 +18,7 @@ import (
 func registerPlugins() {
 	fwkplugin.Register(probe.Type, fwkplugin.StabilityBeta, probe.Factory)
 	fwkplugin.Register(blch.Type, fwkplugin.StabilityBeta, blch.Factory)
+	fwkplugin.Register(kvsticky.Type, fwkplugin.StabilityBeta, kvsticky.Factory)
 }
 
 func main() {
