@@ -49,8 +49,57 @@ default puts a new key on the least-loaded pod and then sticks to it. Load-aware
 72 cluster runs (below).</p></section>
 
 <section class="card"><h2 style="margin-top:0">Method</h2>
-<p class="sub" style="margin:0">Path: load generator (in-cluster Job) → Envoy AI Gateway → custom EPP (llm-d-router v1.1.0, 2 replicas) → 4
-emulator pods. Open-loop Poisson arrivals for 120 s. 300 prompt keys: 25% go to one hot key, the rest follow Zipf(1.1). Each key has a
+<figure style="margin:4px 0 14px"><svg viewBox="0 0 900 330" role="img" aria-labelledby="dp-t dp-d">
+<title id="dp-t">Benchmark data path</title>
+<desc id="dp-d">The load generator sends streaming requests to the Envoy AI Gateway. For each request the gateway asks the endpoint picker
+(2 replicas of llm-d-router with this repo's bounded-load-ch plugin) which pod to use, over ext_proc. The gateway forwards the request to the
+chosen emulator pod, which streams tokens back. The endpoint picker scrapes queue and KV-cache metrics from the pods.</desc>
+<defs><marker id="dp-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M0,0L10,5L0,10z" style="fill:var(--ink2)"/></marker></defs>
+<style>.dp-box{fill:var(--surface);stroke:var(--axis);stroke-width:1.5}.dp-key{stroke:var(--s1);stroke-width:2}
+.dp-ln{stroke:var(--ink2);stroke-width:1.6;fill:none}.dp-dash{stroke-dasharray:5 4}.dp-sm{font-size:11px}</style>
+<!-- load generator -->
+<rect class="dp-box" x="10" y="70" width="160" height="78" rx="8"/>
+<text class="ttl" x="90" y="98" text-anchor="middle">Load generator</text>
+<text class="t2 dp-sm" x="90" y="116" text-anchor="middle">in-cluster Job, open-loop</text>
+<text class="t2 dp-sm" x="90" y="131" text-anchor="middle">Poisson, streaming</text>
+<!-- gateway -->
+<rect class="dp-box" x="250" y="62" width="210" height="94" rx="8"/>
+<text class="ttl" x="355" y="90" text-anchor="middle">Envoy AI Gateway</text>
+<text class="t2 dp-sm" x="355" y="108" text-anchor="middle">llm-gateway (Envoy Gateway v1.10)</text>
+<text class="t2 dp-sm" x="355" y="123" text-anchor="middle">HTTPRoute → InferencePool</text>
+<text class="t2 dp-sm" x="355" y="138" text-anchor="middle">600 s request timeout</text>
+<!-- EPP -->
+<rect class="dp-box dp-key" x="236" y="222" width="238" height="96" rx="8"/>
+<text class="ttl" x="355" y="248" text-anchor="middle">Endpoint picker (EPP) ×2</text>
+<text class="t2 dp-sm" x="355" y="266" text-anchor="middle">llm-d-router v1.1.0 framework</text>
+<text class="t2 dp-sm" x="355" y="281" text-anchor="middle">+ this repo's bounded-load-ch plugin</text>
+<text class="t2 dp-sm" x="355" y="296" text-anchor="middle">router under test = config file</text>
+<!-- pods -->
+<g><rect class="dp-box" x="640" y="20" width="200" height="40" rx="7"/><text x="740" y="45" text-anchor="middle">emulator pod 1</text></g>
+<g><rect class="dp-box" x="640" y="72" width="200" height="40" rx="7"/><text x="740" y="97" text-anchor="middle">emulator pod 2</text></g>
+<g><rect class="dp-box" x="640" y="124" width="200" height="40" rx="7"/><text x="740" y="149" text-anchor="middle">emulator pod 3</text></g>
+<g><rect class="dp-box" x="640" y="176" width="200" height="40" rx="7"/><text x="740" y="201" text-anchor="middle">emulator pod 4</text></g>
+<text class="t2 dp-sm" x="740" y="236" text-anchor="middle">vLLM-compatible API + metrics,</text>
+<text class="t2 dp-sm" x="740" y="251" text-anchor="middle">prefix cache, placeholder timings</text>
+<!-- arrows -->
+<path class="dp-ln" d="M170,100H248" marker-end="url(#dp-a)"/>
+<text class="dp-sm" x="209" y="92" text-anchor="middle">① request</text>
+<path class="dp-ln" d="M248,124H172" marker-end="url(#dp-a)"/>
+<text class="t2 dp-sm" x="209" y="140" text-anchor="middle">⑤ tokens</text>
+<path class="dp-ln" d="M330,158V220" marker-end="url(#dp-a)"/>
+<path class="dp-ln" d="M380,220V158" marker-end="url(#dp-a)"/>
+<text class="dp-sm" x="322" y="186" text-anchor="end">② ext_proc:</text>
+<text class="dp-sm" x="322" y="200" text-anchor="end">which pod?</text>
+<text class="dp-sm" x="388" y="186">③ chosen pod</text>
+<path class="dp-ln" d="M460,96L638,92" marker-end="url(#dp-a)"/>
+<text class="dp-sm" x="548" y="84" text-anchor="middle">④ forward + stream</text>
+<path class="dp-ln dp-dash" d="M640,200C560,200 520,270 476,270" marker-end="url(#dp-a)"/>
+<text class="t2 dp-sm" x="560" y="268" text-anchor="middle">metrics scrape</text>
+<text class="t2 dp-sm" x="560" y="282" text-anchor="middle">(queue, KV usage)</text>
+</svg><figcaption>Every router is the same EPP binary with a different config. Parallel benchmarks run 4 isolated copies of
+route + EPP + pods (“lanes”) behind the same gateway, selected by the <code>x-bench-lane</code> request header.</figcaption></figure>
+<p class="sub" style="margin:0">Open-loop Poisson arrivals for 120 s. 300 prompt keys: 25% go to one hot key, the rest follow Zipf(1.1). Each key has a
 ~3,200-token shared prefix plus a short unique question, and each answer is 32 tokens. Every arm uses the same seed; the EPP is restarted and
 emulator caches are reset before each run. <b>Good request:</b> HTTP 200, stream finished, TTFT ≤ 2 s and mean TPOT ≤ 100 ms, counted for requests
 arriving after the first 30 s. These definitions were fixed before the main runs (<code>bench/PREREGISTERED.md</code>).
