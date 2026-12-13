@@ -11,7 +11,9 @@ What is exact and what is approximate:
     eviction at this scale), weights 2/2/3, max-score picker with random ties, metrics refreshed every `scrape_s`.
     Not exact: treat default results as indicative and check them on the cluster.
   - Screening policies (docs/GOODPUT-PLAN.md step 4): hot-a<a>-lf<f> (router/hotkey.py), score-r<w> (ring as a scorer),
-    scraped-lf<f> (bounded walk on scraped load), sticky[-d<d>]-lf<f> (load-aware first placement, then sticky).
+    scraped-lf<f> (bounded walk on scraped load), sticky[-d<d>]-lf<f> (load-aware first placement, then sticky),
+    bal-a<a>-lf<f>[-s<slack>][-d<d>][-m<min share>][-c<key cost>] (router/balanced.py), and the KV-event policies
+    precise[-e<lag s>] (llm-d precise prefix scorer stand-in) and kvs-lf<f>[-e<lag s>] (KV-sticky).
 
     uv run python -m sim.emusim run --policy ring-plain --pods emu-a-0,emu-a-1,emu-a-2,emu-a-3
     uv run python -m sim.emusim validate            # against local cluster runs
@@ -32,6 +34,7 @@ from bench.loadgen import key_prefix, schedule
 from emulator.model import Engine, Params, block_hashes, tokenize
 from emulator.server import load_params, CAL
 from router.bounded import BoundedLoadRouter
+from router.balanced import BalancedRouter
 from router.hotkey import HotKeyRouter
 
 POLICIES = {"random": None, "llmd-default": None, "ring-plain": 1e6, "ring-lf2.0": 2.0, "ring-lf1.25": 1.25,
@@ -50,8 +53,18 @@ def parse_hot(policy):
     return (float(m.group(1)), float(m.group(2))) if m else None
 
 
+def parse_bal(policy):
+    """'bal-a3-lf2.0' -> (alpha, load factor, slack 0.1, choices None); '-s0.3' sets the slack, '-d2' power of d."""
+    m = re.fullmatch(r"bal-a([0-9.]+)-lf([0-9.e+]+)(?:-s([0-9.]+))?(?:-d([0-9]+))?(?:-m([0-9.e-]+))?(?:-c([0-9.e-]+))?",
+                     policy)
+    if not m:
+        return None
+    return (float(m.group(1)), float(m.group(2)), float(m.group(3) or 0.1), int(m.group(4)) if m.group(4) else None,
+            float(m.group(5) or 0.002), float(m.group(6) or 0.0))
+
+
 def known(policy):
-    return (policy in POLICIES or parse_hot(policy) is not None or parse_param(policy, "score-r") is not None
+    return (re.fullmatch(r"kvs-lf[0-9.e+]+(-e[0-9.]+)?|precise(-e[0-9.]+)?", policy) is not None or policy in POLICIES or parse_hot(policy) is not None or parse_bal(policy) is not None or parse_param(policy, "score-r") is not None
             or parse_param(policy, "scraped-lf") is not None or parse_sticky(policy) is not None)
 
 
@@ -196,6 +209,99 @@ class Random:
         pass
 
 
+class KVView:
+    """What KV-cache events tell an EPP: each pod's cached prefix blocks (engine block hashes), the same for every EPP
+    replica. Pods publish every `event_s`; an EPP sees a publication `delay_s` later. Blocks appear once their prefill
+    finishes (vLLM's BlockStored) and disappear on eviction (BlockRemoved)."""
+
+    def __init__(self, pods, event_s=0.05, delay_s=0.05):
+        self.pods, self.event_s, self.delay_s = pods, event_s, delay_s
+        self.pub, self.t = [], -1.0          # [(t, {pod: frozenset(blocks)})]
+
+    def get(self, now, sim):
+        if now - self.t >= self.event_s:
+            self.pub.append((now, {p: frozenset(sim.engines[p].cache) for p in self.pods}))
+            self.t = now
+        seen = None
+        while self.pub and self.pub[0][0] <= now - self.delay_s:
+            seen = self.pub.pop(0)
+        if seen is not None:
+            self.pub.insert(0, seen)          # keep the newest visible publication
+        return self.pub[0][1] if self.pub and self.pub[0][0] <= now - self.delay_s else {p: frozenset() for p in self.pods}
+
+
+def matched(blocks, have):
+    n = 0
+    for h in blocks:
+        if h not in have:
+            break
+        n += 1
+    return n
+
+
+class Precise:
+    """llm-d precise-prefix-cache-scorer stand-in: the default's queue / KV / prefix scores (2/2/3), with the prefix score
+    from KV events (the same on every replica) instead of a per-replica index of past picks."""
+
+    def __init__(self, pods, rng, delay_s=0.05, weights=(2, 2, 3)):
+        self.pods, self.rng, self.w = pods, rng, weights
+        self.m, self.kv = Scraped(pods), KVView(pods, delay_s=delay_s)
+
+    def choose(self, rid, req, epp, now, sim):
+        m, view = self.m.get(now, sim), self.kv.get(now, sim)
+        qs = [m[p][0] for p in self.pods]
+        lo, hi = min(qs), max(qs)
+        blocks = req["eblocks"]
+        best, cands = None, []
+        for p in self.pods:
+            q = 1.0 if hi == lo else (hi - m[p][0]) / (hi - lo)
+            pre = matched(blocks, view[p]) / len(blocks) if blocks else 0.0
+            sc = self.w[0] * q + self.w[1] * (1.0 - m[p][2]) + self.w[2] * pre
+            if best is None or sc > best + 1e-12:
+                best, cands = sc, [p]
+            elif abs(sc - best) <= 1e-12:
+                cands.append(p)
+        return self.rng.choice(cands)
+
+    def release(self, rid, epp):
+        pass
+
+
+class KVSticky:
+    """Sticky placement on a shared view. Holders = pods whose published cache has at least `min_match` of the key's
+    prefix blocks, plus pods this replica sent the key to in the last `pending_s` (events not in yet). Go to the
+    least-loaded holder (scraped running + waiting) unless it is at ceil(lf * (total + 1) / N); otherwise, or with no
+    holder, the least-loaded pod. Ties: the key's ring order, so replicas agree."""
+
+    def __init__(self, pods, lf, n_epp, delay_s=0.05, min_match=0.5, pending_s=2.0):
+        self.pods, self.lf, self.min_match, self.pending_s = pods, lf, min_match, pending_s
+        self.order, self.m, self.kv = ring_order(pods), Scraped(pods), KVView(pods, delay_s=delay_s)
+        self.pending = [dict() for _ in range(n_epp)]      # replica -> key -> {pod: t}
+
+    def choose(self, rid, req, epp, now, sim):
+        m, view = self.m.get(now, sim), self.kv.get(now, sim)
+        load = {p: m[p][0] + m[p][1] for p in self.pods}
+        order = self.order(req["rkey"])
+        blocks = req["eblocks"]
+        need = max(1, int(self.min_match * len(blocks)))
+        mine = {p: t for p, t in self.pending[epp].get(req["rkey"], {}).items() if now - t < self.pending_s}
+        holders = [p for p in order if p in mine or matched(blocks, view[p]) >= need]
+        cap = math.ceil(self.lf * (sum(load.values()) + 1) / len(self.pods))
+        pick = None
+        if holders:
+            best = min(holders, key=lambda p: load[p])
+            if load[best] < cap:
+                pick = best
+        if pick is None:
+            pick = min(order, key=lambda p: load[p])
+        mine[pick] = now
+        self.pending[epp][req["rkey"]] = mine
+        return pick
+
+    def release(self, rid, epp):
+        pass
+
+
 class LlmdDefault:
     def __init__(self, pods, n_epp, rng, scrape_s=0.05, weights=(2, 2, 3)):
         self.pods, self.rng, self.scrape_s, self.w = pods, rng, scrape_s, weights
@@ -245,8 +351,18 @@ class Sim:
         self.rng = random.Random(seed + 1)
         self.n_epp, self.epp_mode = n_epp, epp_mode
         hot, wr, slf = parse_hot(policy), parse_param(policy, "score-r"), parse_param(policy, "scraped-lf")
-        stk = parse_sticky(policy)
-        if stk is not None:
+        stk, bal = parse_sticky(policy), parse_bal(policy)
+        kvs = re.fullmatch(r"kvs-lf([0-9.e+]+)(?:-e([0-9.]+))?", policy)
+        pre = re.fullmatch(r"precise(?:-e([0-9.]+))?", policy)
+        if kvs:
+            self.policy = KVSticky(self.pods, float(kvs.group(1)), n_epp, delay_s=float(kvs.group(2) or 0.05))
+        elif pre:
+            self.policy = Precise(self.pods, self.rng, delay_s=float(pre.group(1) or 0.05))
+        elif bal is not None:
+            self.policy = Ring(self.pods, None, n_epp, make=lambda: BalancedRouter(
+                vnodes=100, alpha=bal[0], load_factor=bal[1], slack=bal[2], choices=bal[3],
+                min_share=bal[4], key_cost=bal[5]))
+        elif stk is not None:
             self.policy = Sticky(self.pods, stk[1], n_epp, d=stk[0])
         elif wr is not None:
             self.policy = RingScorer(self.pods, wr, self.rng)
@@ -273,7 +389,7 @@ class Sim:
             pre = key_prefix(k, self.prompt_chars)
             toks = tokenize(pre)
             self.keyinfo[k] = {"toks": toks, "rkey": A.router_key(pre, self.key_bytes),
-                               "pblocks": block_hashes(toks, 64)}
+                               "pblocks": block_hashes(toks, 64), "eblocks": block_hashes(toks, self.params.block_size)}
         return self.keyinfo[k]
 
     def epp_for(self, i):
