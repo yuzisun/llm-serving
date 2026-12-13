@@ -101,6 +101,7 @@ async def run(a):
     prefixes = {}
     recs, tasks = [], []
     t_begin = time.monotonic()
+    a.t0_wall = time.time()   # wall clock at t=0, to line requests up with injected faults and pod events
     for i, (at, key) in enumerate(sched):
         await asyncio.sleep(max(0.0, t_begin + at - time.monotonic()))
         prefix = prefixes.setdefault(key, key_prefix(key, a.prompt_chars))
@@ -127,7 +128,7 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=32)
     a = ap.parse_args()
     recs = asyncio.run(run(a))
-    print(json.dumps({"args": vars(a), "requests": recs}))
+    print(json.dumps({"args": vars(a), "t0_wall": a.t0_wall, "requests": recs}))
 
 
 if __name__ == "__main__":

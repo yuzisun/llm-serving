@@ -25,6 +25,7 @@ async def get(port, path):
 
 async def with_server(fn, startup=0.0):
     s, srv, drv = await serve(FAST, startup, port=0)
+    s._srv = srv
     port = srv.sockets[0].getsockname()[1]
     try:
         await fn(s, port)
@@ -196,4 +197,25 @@ def test_reset_applies_prefill_scale_and_cache_config_info():
         r, w = await http(port, "POST", "/admin/reset", {})   # scale is relative to the base, not cumulative
         await r.read()
         assert s.engine.p.prefill_per_token_s == FAST.prefill_per_token_s
+    run(t)
+
+
+def test_shutdown_finishes_in_flight_and_refuses_new_connections():
+    async def t(s, port):
+        srv = s._srv
+        r, w = await http(port, "POST", "/v1/completions", {"prompt": "q" * 200, "max_tokens": 40, "stream": True})
+        await r.readuntil(b"\r\n\r\n")
+        await asyncio.sleep(0.02)
+        drain = asyncio.create_task(s.shutdown(srv, 5))
+        await asyncio.sleep(0.02)
+        assert not s.ready
+        try:
+            await asyncio.open_connection("127.0.0.1", port)
+            refused = False
+        except OSError:
+            refused = True
+        assert refused
+        body = await r.read()
+        assert b"[DONE]" in decode_chunks(body).encode()   # in-flight stream ran to completion
+        assert await drain is True
     run(t)

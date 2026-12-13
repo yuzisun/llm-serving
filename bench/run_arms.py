@@ -12,7 +12,7 @@ import subprocess
 import time
 import urllib.request
 
-NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v2"
+NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v3"
 URL = "http://llm-gateway.default.svc.cluster.local/v1/chat/completions"
 ARMS = pathlib.Path(__file__).with_name("arms")
 
@@ -104,7 +104,7 @@ def apply_arm(arm):
     return "parsed config" in logs
 
 
-def run_job(name, rate, duration, seed):
+def start_job(name, rate, duration, seed):
     sh(f"kubectl delete job {name} --ignore-not-found --wait=true")
     job = f"""apiVersion: batch/v1
 kind: Job
@@ -123,8 +123,16 @@ spec:
         resources: {{requests: {{cpu: "1", memory: 512Mi}}}}
 """
     sh("kubectl apply -f -", input=job)
+
+
+def wait_job(name, duration):
     sh(f"kubectl wait --for=condition=complete job/{name} --timeout={int(duration) + 240}s", check=False)
     return json.loads(sh(f"kubectl logs job/{name}").strip().splitlines()[-1])
+
+
+def run_job(name, rate, duration, seed):
+    start_job(name, rate, duration, seed)
+    return wait_job(name, duration)
 
 
 def main():
