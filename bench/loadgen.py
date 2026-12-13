@@ -57,12 +57,12 @@ def record_usage(rec, line):
             rec.setdefault(k, emu[k])
 
 
-async def one(host, port, path, body, rec):
+async def one(host, port, path, body, rec, headers=""):
     t0 = time.monotonic()
     rec["start"] = t0
     try:
         r, w = await asyncio.open_connection(host, port)
-        w.write((f"POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n"
+        w.write((f"POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{headers}"
                  f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body)
         await w.drain()
         status = int((await r.readline()).split()[1])
@@ -100,6 +100,7 @@ async def run(a):
     sched = schedule(a.keys, a.hot_share, a.zipf, a.rate, a.duration, a.seed)
     prefixes = {}
     recs, tasks = [], []
+    headers = "".join(f"{h.split(':', 1)[0].strip()}: {h.split(':', 1)[1].strip()}\r\n" for h in (getattr(a, "header", None) or []))
     t_begin = time.monotonic()
     a.t0_wall = time.time()   # wall clock at t=0, to line requests up with injected faults and pod events
     for i, (at, key) in enumerate(sched):
@@ -109,7 +110,7 @@ async def run(a):
                            "messages": [{"role": "user", "content": f"{prefix}\nQuestion {i}: summarise."}]}).encode()
         rec = {"i": i, "key": key, "at": at}
         recs.append(rec)
-        tasks.append(asyncio.create_task(one(u.hostname, u.port or 80, u.path, body, rec)))
+        tasks.append(asyncio.create_task(one(u.hostname, u.port or 80, u.path, body, rec, headers)))
     await asyncio.wait_for(asyncio.gather(*tasks), a.duration + a.drain)
     return recs
 
@@ -126,6 +127,7 @@ def main():
     ap.add_argument("--zipf", type=float, default=1.1)
     ap.add_argument("--prompt-chars", type=int, default=12800, help="~4 chars per token")
     ap.add_argument("--max-tokens", type=int, default=32)
+    ap.add_argument("--header", action="append", default=[], help="extra request header 'Name: value' (repeatable)")
     a = ap.parse_args()
     recs = asyncio.run(run(a))
     print(json.dumps({"args": vars(a), "t0_wall": a.t0_wall, "requests": recs}))
