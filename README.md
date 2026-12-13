@@ -4,6 +4,11 @@ A small, reproducible LLM inference serving cluster on GKE: **vLLM** replicas be
 
 > **Status: planning.** Only the plan exists so far (`docs/PLAN.md`). Nothing described below is implemented yet.
 
+## Live pages
+
+- [Router demo](https://yuzisun.github.io/llm-serving/demo/): run the experiments in your browser (the simulator, via Pyodide) and watch each router against your SLO targets. Links like `demo/#preset=2` run one experiment directly.
+- [Cluster results](https://yuzisun.github.io/llm-serving/) and [slides](https://yuzisun.github.io/llm-serving/slides/goodput.html).
+
 ## The problem
 
 Every replica serves identical copies of the model and keeps a KV cache of recent prompt prefixes. A request whose prefix is already cached runs several times faster. Each request carries a **key** (a hash of its prompt prefix), and the router must pick a replica for it:

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Router demo: goodput under SLOs</title>
+<link rel="stylesheet" href="demo.css">
+</head>
+<body>
+<div class="viz">
+<header>
+  <h1>How the router changes goodput</h1>
+  <p class="lede">Pick an experiment, run it, and watch each router against your SLO targets.
+  The simulator runs in your browser: the same engine, workload and router code as the cluster benchmark
+  (<a href="https://github.com/yuzisun/llm-serving/blob/main/sim/demo.py">sim/demo.py</a>), with placeholder timings.
+  <a href="../slides/goodput.html">Slides</a> · <a href="../">Cluster results</a></p>
+</header>
+
+<section aria-labelledby="h-exp">
+  <h2 id="h-exp">Experiment</h2>
+  <div id="presets" class="presets" role="group" aria-label="Experiment presets"></div>
+  <p id="caption" class="caption"></p>
+</section>
+
+<details id="settings" class="settings">
+  <summary>Settings</summary>
+  <form id="form" class="grid">
+    <fieldset class="arms"><legend>Routers</legend><div id="arms"></div></fieldset>
+    <label>Arrival rate <output id="rate-out"></output>
+      <input type="range" id="rate" min="8" max="32" step="1"></label>
+    <label>Worker pods <select id="pods"><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
+    <label>EPP replicas <select id="epp">
+      <option value="1">1 replica (sees all traffic)</option><option value="2">2 replicas, traffic split</option></select></label>
+    <label>Prefill cost <select id="scale"><option value="0.5">×0.5</option><option value="1">×1</option>
+      <option value="1.5">×1.5</option><option value="2">×2</option></select></label>
+    <label>Duration <select id="duration"><option value="60">60 s</option><option value="120">120 s</option>
+      <option value="180">180 s</option></select></label>
+    <label>KV-event delay <select id="kvdelay"><option value="0.05">50 ms</option><option value="0.5">0.5 s</option>
+      <option value="2">2 s</option></select></label>
+    <label>Event <select id="event"><option value="none">None</option>
+      <option value="worker-restart">Worker restart (cache lost)</option>
+      <option value="epp-restart">EPP replica restart (router state lost)</option>
+      <option value="burst">Traffic burst</option></select></label>
+    <label>Event at <select id="event-t"></select></label>
+    <label>Burst extra rate <select id="burst-rate"><option value="8">+8 req/s</option><option value="14">+14 req/s</option>
+      <option value="20">+20 req/s</option></select></label>
+  </form>
+</details>
+
+<div class="runbar">
+  <button id="run" class="primary" type="button">Run</button>
+  <span id="status" class="status" role="status" aria-live="polite"></span>
+</div>
+
+<section aria-labelledby="h-slo" class="slo">
+  <h2 id="h-slo">SLO targets</h2>
+  <div class="grid slo-grid">
+    <label>TTFT ≤ <input id="slo-ttft" type="number" min="0.1" max="10" step="0.1" value="2"> s</label>
+    <label>Mean TPOT ≤ <input id="slo-tpot" type="number" min="10" max="1000" step="10" value="100"> ms</label>
+    <label>Goodput target ≥ <input id="slo-target" type="number" min="50" max="100" step="1" value="95"> %</label>
+  </div>
+  <p class="meta">A request is good if it completes, its first token arrives within the TTFT target and its mean time per
+  output token is within the TPOT target. Change a target and every number below is recomputed; no re-run needed.</p>
+</section>
+
+<section id="monitor" class="monitor" hidden>
+  <div class="playbar">
+    <button id="play" type="button" aria-label="Pause">❚❚</button>
+    <input id="scrub" type="range" min="0" max="120" step="0.1" value="0" aria-label="Simulation time">
+    <span id="clock" class="clock">0 s</span>
+    <label class="speed">Speed <select id="speed"><option value="1">1×</option><option value="4">4×</option>
+      <option value="10" selected>10×</option><option value="30">30×</option></select></label>
+  </div>
+
+  <h2>Scoreboard <span class="meta">goodput after a 30 s warm-up, requests finished so far</span></h2>
+  <div id="cards" class="cards"></div>
+
+  <h2>Rolling SLOs <span class="meta">10 s windows</span></h2>
+  <div id="legend" class="legend"></div>
+  <div id="charts"></div>
+
+  <div class="two">
+    <div>
+      <h2>Alerts <span class="meta">window goodput against the target, after warm-up</span></h2>
+      <ol id="alerts" class="alerts"></ol>
+    </div>
+    <div>
+      <h2>Pod load <span class="meta">running + waiting requests per pod, each second</span></h2>
+      <div id="heat"></div>
+    </div>
+  </div>
+</section>
+<div id="tip" class="tip" hidden></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
