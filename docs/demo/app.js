@@ -238,6 +238,8 @@ const W = 1160, H = 190, M = { l: 52, r: 16, t: 26, b: 24 };
 let charts = [];
 
 function buildMonitor(base) {
+  framed = null;                       // new chart objects (and maybe new events): always redraw their frames
+  $("alerts").dataset.key = "";
   $("monitor").hidden = false;
   $("scrub").max = base.duration;
   const legend = $("legend"); legend.replaceChildren();
