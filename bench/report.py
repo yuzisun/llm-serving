@@ -19,18 +19,22 @@ from collections import Counter, defaultdict
 
 from . import analyze as A
 
-ARMS = ["random", "llmd-default", "ring-plain", "ring-lf1.1", "ring-lf1.25", "ring-lf2.0"]
+ARMS = ["random", "llmd-default", "ring-plain", "ring-lf1.1", "ring-lf1.25", "ring-lf2.0", "llmd-precise", "kv-sticky"]
 NAMES = {"random": "Random", "llmd-default": "llm-d default scorers", "ring-plain": "Ring, unbounded",
-         "ring-lf1.1": "Bounded ×1.1", "ring-lf1.25": "Bounded ×1.25", "ring-lf2.0": "Bounded ×2.0"}
+         "ring-lf1.1": "Bounded ×1.1", "ring-lf1.25": "Bounded ×1.25", "ring-lf2.0": "Bounded ×2.0",
+         "llmd-precise": "llm-d precise (KV events)", "kv-sticky": "KV-sticky (ours, KV events)",
+         "hot-ring": "Bounded ×2.0 + hot-key copies"}
 SLOT = {a: i + 1 for i, a in enumerate(ARMS)}          # fixed: colour follows the arm, never its rank
+SLOT["hot-ring"] = SLOT["ring-lf2.0"]                  # the same ring router with step 4.2 added
+SIM_POLICY = {"llmd-default": "llmd-default", "precise": "llmd-precise", "kvs-lf1000000": "kv-sticky", "hot-a3-lf2.0": "hot-ring"}
 e = html.escape
 HEAD = 1.2   # headroom beyond the last tick so end-of-bar value labels never clip
 
 CSS = """
 .viz{color-scheme:light;--surface:#fff;--page:#f9f9f9;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;
---s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--good:#006c10;--bad:#dc3c3d}
+--s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647;--good:#006c10;--bad:#dc3c3d}
 @media (prefers-color-scheme:dark){:root:where(:not([data-theme=light])) .viz{color-scheme:dark;--surface:#191919;--page:#0b0b0b;
---ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;
+--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;
 --good:#53c556}}
 body{margin:0;background:var(--page,#f9f9f9);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
 .viz{background:var(--page);color:var(--ink);padding:24px 16px 64px}
@@ -40,6 +44,11 @@ figure{margin:0}figcaption{color:var(--ink2);font-size:13px;margin-top:6px}svg{w
 svg text{fill:var(--ink);font:12px system-ui,sans-serif}svg .t2{fill:var(--ink2)}svg .ttl{font-weight:600;font-size:13px}
 .grid{stroke:var(--grid);stroke-width:1}.axis{stroke:var(--axis);stroke-width:1}.ring{stroke:var(--surface);stroke-width:2}
 .hit{fill:transparent}.hov:hover{opacity:.82}.legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 8px;font-size:13px;color:var(--ink2)}
+.steps{margin:0;padding:0;list-style:none;counter-reset:st}.steps li{position:relative;padding:0 0 14px 40px;border-left:2px solid var(--grid);margin-left:14px}
+.steps li:last-child{border-left-color:transparent}.steps li::before{counter-increment:st;content:counter(st);position:absolute;left:-15px;top:0;width:28px;height:28px;
+border-radius:50%;background:var(--surface);border:2px solid var(--axis);text-align:center;line-height:24px;font-size:13px;font-weight:600}
+.steps b.t{display:block;font-size:15px}.steps .r{color:var(--ink2);font-size:14px}.tag{font-size:12px;padding:1px 7px;border-radius:9px;
+border:1px solid var(--axis);margin-left:6px;color:var(--ink2);white-space:nowrap}
 .legend i{display:inline-block;width:14px;height:0;border-top:3px solid;vertical-align:middle;margin-right:6px;border-radius:2px}
 table{border-collapse:collapse;font-size:13px;width:100%}th,td{white-space:nowrap;padding:4px 8px;border-bottom:1px solid var(--grid);text-align:right;
 font-variant-numeric:tabular-nums}th:first-child,td:first-child{text-align:left}th{color:var(--ink2);font-weight:600}
@@ -312,6 +321,99 @@ def card(title, sub, inner):
     return f'<section class="card"><h2 style="margin-top:0">{e(title)}</h2><p class="sub" style="margin-bottom:8px">{sub}</p>{inner}</section>'
 
 
+def f_rps(v, axis=False):
+    return f"{v:.0f}" if axis else f"{v:g} req/s"
+
+
+STEPS = [
+    ("Baseline: our ring vs the llm-d default", "kept as the reference",
+     "One pod layout, 20 req/s. Random placement: 3% goodput. The llm-d default: 99–100% when one endpoint-picker (EPP) replica takes "
+     "the traffic, 47.7–83% when traffic splits across both replicas. Our consistent-hash ring: 90.8–98.7%, whatever the split."),
+    ("Instrument every request", "tool",
+     "Each response reports which pod served it, cached tokens and how much prefill ran next to it. Finding: requests miss the TPOT "
+     "target when cache-miss prefill lands on the pod decoding them."),
+    ("Vary the cost model (prefill ×0.5 / ×1 / ×2)", "changed the metric",
+     "At ×0.5 every router passes and at ×2 every router fails at 20 req/s, so one fixed rate only separates routers near capacity. "
+     "Headline metric from here: the highest rate held at ≥ 95% goodput."),
+    ("Many pod layouts, bounded load, hot-key copies", "kept: bounded ×2.0 + copies",
+     "In the simulator over 200 layouts the unbounded ring ranges 37–99.5% (mean 85.7%). Bounding at ×2.0: mean 93.3%. Adding hot-key "
+     "copies: mean 94.3%, worst layout 63% → 79%. Still ~5 points behind the default with one EPP replica."),
+    ("Load-aware placement for the ring (ring as a score, scraped load)", "dropped: no gain",
+     "Neither beat bounded ×2.0. A diagnostic “sticky” policy (new key to the least-loaded pod, then stay) reproduced the default "
+     "(98.5% vs 99.4%), so the default's edge is load-aware first placement plus stickiness. But any per-replica key table collapses "
+     "when traffic splits, which is exactly the default's failure."),
+    ("Agree without shared state (balance keys by traffic share)", "dropped: negative result",
+     "The more evenly it balanced, the less the two replicas agreed, and split goodput followed agreement (92% → 95, 46% → 73). "
+     "Also learned: under load the winners keep the hot key on one pod."),
+    ("Shared cache state from KV-cache events (simulator)", "kept",
+     "Pods publish which prefix blocks they hold; every replica sees the same view. Capacity at ≥ 95%: default 24 / 18 req/s "
+     "(one / split EPP), llm-d precise 24 / 25, our KV-sticky 26 / 27, our best ring 18 / 18."),
+    ("KV events on the cluster", "result",
+     "Emulator publishes vLLM-format events; llm-d's precise prefix scorer and our KV-sticky scorer read them. At 24 req/s with split "
+     "traffic: default 5–8%, llm-d precise 98–99%, KV-sticky 93–98%. KV events fix the collapse; llm-d's own scorer is as good as "
+     "or slightly better than ours."),
+]
+
+
+def steps_card():
+    items = "".join(f'<li><b class="t">{e(t)}<span class="tag">{e(tag)}</span></b><span class="r">{e(r)}</span></li>'
+                    for t, tag, r in STEPS)
+    return card("Step by step: what we tried and what it bought",
+                "Each step kept, changed or dropped something. Cluster results use emulated workers; simulator results use the same "
+                "engine on a virtual clock.", f'<ol class="steps">{items}</ol>')
+
+
+def kv_sections(kv_dirs, sim_dir):
+    out = []
+    docs = []
+    for dd in kv_dirs:
+        docs += [A.read(f) for f in sorted(glob.glob(str(pathlib.Path(dd) / "*" / "*.json*")))]
+    arms = ["llmd-default", "llmd-precise", "kv-sticky"]
+    docs = [d for d in docs if d["arm"] in arms]
+    if docs:
+        by = defaultdict(list)
+        for d in docs:
+            by[(d["rate"], d["arm"])].append((d, A.summarize(d)))
+        rates = sorted({k[0] for k in by})
+        panels = [{"title": f"{r:g} req/s", "fmt": f_pct, "xmax": 1.0,
+                   "data": {a: agg([s for _, s in by[(r, a)]], lambda x: x["goodput"]) for a in arms}} for r in rates]
+        rows = []
+        for r in rates:
+            for a in arms:
+                for d, sm in sorted(by[(r, a)], key=lambda x: (x[0]["lane"], x[0]["repeat"])):
+                    sp = sm["epp_split"]
+                    rows.append([f"{r:g}", NAMES[a], d["lane"], d["repeat"], f_pct(sm["goodput"]), f_pct(sm["hit_rate"]),
+                                 "one replica" if not sp or len(sp) < 2 or sp[1] == 0 else "split"])
+        n = Counter((d["rate"], d["arm"]) for d in docs)
+        out.append(card("Cluster: KV-cache events fix the split collapse",
+                        "Same workload, prefill ×1, on the 4 lanes. The llm-d default (per-replica prefix index) against llm-d's precise "
+                        "prefix scorer and our KV-sticky scorer, both reading the pods' KV-cache events. At 24 req/s every default run "
+                        "had traffic split across its two EPP replicas and collapsed; the event-driven routers held. At 28 req/s every "
+                        f"router is past capacity. Runs per bar: {min(n.values())}–{max(n.values())}.",
+                        legend(arms) + "<figure>" + hbar_panels(panels, arms, label_w=190) +
+                        "<figcaption>Bars: mean goodput (TPOT ≤ 100 ms); dots: individual runs on different lanes.</figcaption></figure>" +
+                        table(["req/s", "arm", "lane", "repeat", "goodput", "hit rate", "EPP replicas"], rows)))
+    cf = pathlib.Path(sim_dir) / "capacity.json" if sim_dir else None
+    if cf and cf.exists():
+        cap = [c for c in json.loads(cf.read_text()) if c["policy"] in SIM_POLICY]
+        carms = [a for a in ("hot-ring", "llmd-default", "llmd-precise", "kv-sticky") if any(SIM_POLICY[c["policy"]] == a for c in cap)]
+        get = lambda mode, a: next((c for c in cap if c["epp_mode"] == mode and SIM_POLICY[c["policy"]] == a), None)
+        panels = [{"title": t, "fmt": f_rps, "xmax": 30.0, "none": "—",
+                   "data": {a: ((get(m, a) or {}).get("capacity"), []) for a in carms}}
+                  for t, m in (("one EPP replica active", "one"), ("traffic split across 2 replicas", "split"))]
+        rows = [[NAMES[SIM_POLICY[c["policy"]]], "one" if c["epp_mode"] == "one" else "split", f_rps(c["capacity"]),
+                 ", ".join(f"{float(r):g}: {v * 100:.0f}%" for r, v in sorted(c["min_by_rate"].items(), key=lambda kv: float(kv[0])))]
+                for c in cap]
+        out.append(card("Simulator: capacity at ≥ 95% goodput",
+                        "Highest request rate where the worst of 3 seeds keeps ≥ 95% goodput (prefill ×1, one layout). This is the "
+                        "headline metric chosen in step 3. Shared cache state (KV events) is what lifts capacity when traffic splits.",
+                        legend(carms) + "<figure>" + hbar_panels(panels, carms, label_w=230) +
+                        "<figcaption>Longer is better. The cluster confirms the ordering default ≪ event-driven at 24 req/s, but every "
+                        "router fails at 28 req/s there, below the simulator's estimate for KV-sticky.</figcaption></figure>" +
+                        table(["router", "EPP", "capacity", "worst-seed goodput by rate"], rows)))
+    return "".join(out)
+
+
 def latest_sections(par_dir, iso_dir, sim_dir):
     """Sections for the work after the original comparison: newest first. Missing inputs are skipped, not faked."""
     out = []
@@ -358,8 +460,8 @@ def latest_sections(par_dir, iso_dir, sim_dir):
             out.append(card("Why the llm-d default collapses when traffic splits",
                             "Same workload, prefill ×1. With both EPP replicas active, the default scorer spread its popular keys over "
                             "almost every pod, so each pod caches the same prompts and the hit rate falls. Our simulator's model of the split "
-                            "(each replica keeping its own prefix map) predicts only 1.7 pods per key and ~96% goodput, so a halved map "
-                            "does not explain this by itself. Still under investigation.",
+                            "(each replica keeping its own prefix map) predicts only 1.7 pods per key and ~96% goodput, so the exact mechanism "
+                            "is not pinned down, but giving every replica the same cache state (KV events, above) removes the collapse.",
                             '<div style="overflow-x:auto"><table><tr>' + "".join(f"<th>{c}</th>" for c in
                             ["lane", "EPP replicas", "goodput", "hit rate", "pods per top-10 key", "hot-key requests per pod"]) + "</tr>"
                             + "".join("<tr>" + "".join(f"<td>{e(str(c))}</td>" for c in r) + "</tr>" for r in trows) + "</table></div>"))
@@ -533,13 +635,15 @@ def main():
     ap.add_argument("--par", default="results/bench/par")
     ap.add_argument("--iso", default="results/bench/iso")
     ap.add_argument("--sim", default="results/sim")
+    ap.add_argument("--kv", default="results/bench/kv-ab,results/bench/kv-rep", help="KV-event A/B dirs (rate subdirs)")
     ap.add_argument("--out", default="docs/index.html")
     a = ap.parse_args()
     r20, r14 = A.load_dir(a.r20), (A.load_dir(a.r14) if pathlib.Path(a.r14).exists() else [])
     notes = pathlib.Path(a.notes).read_text() if pathlib.Path(a.notes).exists() else ""
     out = pathlib.Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(build(r20, r14, notes, latest_sections(a.par, a.iso, a.sim)))
+    latest = steps_card() + kv_sections([d for d in a.kv.split(",") if d], a.sim) + latest_sections(a.par, a.iso, a.sim)
+    out.write_text(build(r20, r14, notes, latest))
     summ = pathlib.Path(a.r20).parent / "summary.json"
     summ.write_text(json.dumps({"r20": r20, "r14": r14}, indent=1))
     print(f"wrote {out} ({out.stat().st_size // 1024} KB) and {summ}")
