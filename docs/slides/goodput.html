@@ -68,6 +68,29 @@ We never got GPU capacity, so the workers are CPU emulators. The emulator runs t
 :::
 
 ---
+## How the workers are emulated
+
+|||
+### Looks like vLLM from outside
+
+- OpenAI streaming API (chat and completions)
+- `vllm:*` metrics: queue, running, KV usage, prefix hits, TTFT, TPOT
+- vLLM KV-cache events over ZMQ, and `/render` for tokens
+- 1 CPU per pod; a stand-in tokenizer (4 chars per token), so equal prefixes share tokens
+
+|||
+### Behaves like an engine inside
+
+- Continuous batching: up to 32 sequences, a FIFO queue
+- Prefix cache of 16-token blocks, 4,096 blocks per pod, LRU eviction
+- Chunked prefill, at most 2,048 tokens per step
+- **Step time** = 12 ms + 0.8 ms × decoding seqs + ==0.12 ms × prefill tokens==
+
+::: notes
+Each worker runs a deterministic engine model in real time. The same model runs on a virtual clock in our simulator, so the simulator and cluster share one cost model. A worked example: a step with 32 decoding sequences takes 12 + 32 × 0.8 ≈ 38 ms, so TPOT is about 38 ms. A cache miss on a 3,200-token prompt adds 3,200 prefill tokens, split into two chunks; a step carrying a full 2,048-token chunk takes about 38 + 246 ≈ 284 ms, and every request decoding on that pod waits for it. That is why misses hurt TPOT for everyone on the pod, and why cache affinity matters. The timings are placeholders, not measured on a GPU (emulator/calibration.json), so we compare routers across prefill cost ×0.5 to ×2 rather than trusting absolute numbers.
+:::
+
+---
 ## Data plane: how a request is routed
 
 ```mermaid
