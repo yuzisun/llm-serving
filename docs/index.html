@@ -23,9 +23,10 @@ padding:6px 10px;font-size:12px;display:none;z-index:9;box-shadow:0 2px 8px rgba
 </style></head><body><div class="viz"><main>
 <h1>Which router keeps goodput up?</h1><p class="sub">Random, llm-d default scorers, plain consistent hashing and bounded-load consistent hashing, behind a real gateway and endpoint picker.</p>
 <section class="card warn"><h2 style="margin-top:0">Read this first</h2>
-<p class="sub" style="margin:0">Workers are <b>CPU emulators with placeholder timings, not calibrated to an L4</b>. The results show how the
+<p class="sub" style="margin:0">Workers are <b>CPU emulators with placeholder timings</b>; the project has no GPU, so there is no real-hardware calibration. The results show how the
 gateway, endpoint picker and routing policies behave under this cost model. They are not GPU performance numbers. The gap between
-the policies depends on one emulator constant (prompt-processing cost per token), which has not been measured on real hardware yet.</p></section>
+the policies depends on one emulator constant (prompt-processing cost per token), so results are being re-checked across a range of that
+constant and across ring layouts.</p></section>
 
 <section class="card"><h2 style="margin-top:0">What we found</h2>
 <ol style="margin:0;padding-left:20px">

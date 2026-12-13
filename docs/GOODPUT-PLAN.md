@@ -5,7 +5,8 @@ reviewing the final data. Harness and report: `bench/`, page at `docs/index.html
 not committed.
 
 All numbers come from **emulated workers with uncalibrated placeholder timings**. They describe gateway/EPP/router behaviour
-under that cost model, not L4 performance.
+under that cost model, not GPU performance. The project has no GPU, so there will be no hardware calibration
+(`docs/PLAN.md` Revision 6): results have to hold across a range of cost parameters instead.
 
 ## Where we stand (20 req/s, 4 emulator pods, 2 EPP replicas, same seed and pod names in every run)
 
@@ -34,7 +35,7 @@ Re-scoring the same runs (mean / worst run):
 
 At 150 ms the default leads the unbounded ring by 0.9 points on average, while the ring's worst run beats the default's.
 The whole difference is a TPOT tail between 100 and 150 ms, which is where the uncalibrated prefill constant acts.
-**Treat the gap as fragile until the emulator check (step 2) and the L4 calibration.**
+**Treat the gap as fragile until the emulator check (step 2) shows whether it holds across cost parameters and ring layouts.**
 
 ## Findings
 
@@ -90,7 +91,9 @@ sets `updated` before returning the joined error). The errors come from metrics 
 
 ### Step 2: emulator sensitivity check (pulled forward; ~18 runs, ~1 hour)
 Re-run llm-d default, unbounded ring and ×1.25 with the prefill cost per token at ×0.5 and ×2. Report at TPOT 100/150/200 ms.
-**If the ordering flips, pause plugin work until the L4 calibration (E0).**
+**If the ordering flips, the default-vs-ring gap is cost-model dependent: report it that way, and judge every plugin change
+across the same ×0.5–×2 range rather than at one setting.** Ring layout also varies: on 4 lanes with the same seed, the
+unbounded ring scored 90.6–98.7%, so each experiment runs on all 4 layouts (`bench/run_parallel.py`).
 
 ### Step 3: ablate the default (config only) — blocked on the 1-replica hold
 Arms: prefix-only, prefix+queue, prefix+KV, full default. This can't be read at 2 replicas while the split is uncontrolled: the

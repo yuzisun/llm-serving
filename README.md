@@ -16,16 +16,16 @@ Every replica serves identical copies of the model and keeps a KV cache of recen
 
 - **Router:** consistent hashing with virtual nodes (`VirtualNodeRouter`), plus bounded loads (`BoundedLoadRouter`). Each node's load is capped at `ceil(load_factor × active / N)`, and overflow spills clockwise around the ring.
 - **Simulator (`sim1`):** replays 20K requests against 4 replicas, removes one partway through and adds another later. It reports hit rate, spills, p50/p99 latency, utilization, max queue depth, and goodput.
-- **Serving:** the router runs as a plugin in a custom endpoint picker (EPP) in the KServe data path: Gateway → InferencePool → EPP → vLLM pods.
+- **Serving:** the router runs as a plugin in a custom endpoint picker (EPP): Gateway → InferencePool → EPP → workers. Workers are CPU emulators of vLLM (see below).
 - **Autoscaling:** KEDA scales replicas on vLLM metrics such as queue depth and KV-cache usage.
-- **Rollouts without spare GPUs:** rolling updates with no surge capacity, using an in-place canary gated on SLO metrics.
-- **Measurement:** a repeatable baseline under sustained traffic (tokens/s/user, tokens/s/GPU, TTFT, TPOT, p50/p95/p99, queueing, utilization, error rate), then rollout, restart and failure experiments, with requests traced across gateway, EPP and vLLM.
+- **Rollouts without spare capacity:** rolling updates with no surge capacity, using an in-place canary gated on SLO metrics.
+- **Measurement:** a repeatable baseline under sustained traffic (TTFT, TPOT, p50/p95/p99, queueing, cache hit rate, goodput, error rate), then rollout, restart and failure experiments.
 
 ## Environment and limits
 
 - Cluster: GKE `llm-serving`, `us-east4`, project `kubeflow-dsun`.
-- GPU quota is **1× L4**, so the model is a small Qwen3 (Qwen3-8B FP8 target), not a 35B one.
-- Multi-replica behavior (routing, autoscaling, rollouts) is tested with emulated replicas calibrated against the real L4 replica. Results are labelled `real-L4` or `emulated`.
+- **No GPU.** L4 capacity was never obtained, so every worker is a CPU emulator of vLLM with **placeholder timings**. No calibration against real hardware is planned.
+- Results compare routing policies under the emulator's cost model. A ranking counts only if it holds across a range of cost parameters (prefill cost ×0.5–×2) and ring layouts; see `docs/PLAN.md` (Revision 6).
 
 ## Planned layout
 
@@ -34,7 +34,7 @@ router/        VirtualNodeRouter, BoundedLoadRouter
 sim/           discrete-event simulator, sim1
 epp-plugin/    Go plugin for the KServe endpoint picker
 emulator/      vLLM-compatible emulator for multi-replica tests
-deploy/        kustomize overlays (l4-real, emulated)
+deploy/        emulated workers, gateway/EPP manifests
 platform/      cert-manager, Gateway API, KServe, KEDA, OTel
 bench/         load generator, chaos, analysis
 observability/ dashboards and SLO alert rules

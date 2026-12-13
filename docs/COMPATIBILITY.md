@@ -33,7 +33,7 @@ Looked up 2026-12-12 against `llm-d/llm-d-router` tag **v1.1.0** (released 2026-
 5. The chosen gateway streams SSE without buffering and passes `traceparent` and the chosen-pod header.
 6. Whether KServe `LLMInferenceService` accepts a custom scheduler image/config without restoring a stock profile; otherwise a plain worker Deployment with our own InferencePool.
 7. Scale target ownership (KEDA versus KServe) and zero-replica behaviour.
-8. vLLM v0.35.0 on L4 with the chosen FP8/AWQ checkpoint: startup, 8192-token context, and the KV budget.
+8. ~~vLLM v0.35.0 on L4~~: dropped, no GPU (`docs/PLAN.md` Revision 6).
 
 ## Verified in this repo (`epp-plugin/`, `go test -race ./...`, PR #7)
 
@@ -133,7 +133,7 @@ Emulated workers, not vLLM: this proves gateway/EPP/plugin behaviour, not model 
 - Two EPP replicas (leader election / how Envoy balances ext_proc streams / split load counters), and EPP behaviour under
   load-factor spill (these runs never exceeded the cap; `spill`/`overflow` stayed 0).
 - Gateway timeouts shorter than generation time with the policy in place (only the 15 s default was exercised).
-- Real vLLM workers (L4 not yet acquired).
+- Real vLLM workers: out of scope, no GPU (`docs/PLAN.md` Revision 6).
 
 ## Two EPP replicas and load-factor spill (same setup, EPP `replicas: 2`, no leader election)
 **Spill under a hot key: proven.** 80 concurrent streams of one prompt (`loadFactor 1.25`, 4 pods): pods held 25/25/25/5
