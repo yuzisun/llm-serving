@@ -1,6 +1,7 @@
 # Plan: beat the llm-d default scorers on goodput
 
-Status: steps 1 and 2 done; steps 4.1, 4.2 and 4.3 screened in the simulator (section "Step 4 screen"). KV-event
+Status (2026-12-13): KV-sticky v2 beats llm-d precise at the cluster knee (section "Beating llm-d precise"); the ring is
+retired after the disruption tests. Earlier: steps 1 and 2 done; steps 4.1, 4.2 and 4.3 screened in the simulator (section "Step 4 screen"). KV-event
 placement screened and run on the cluster: llm-d's precise prefix scorer beats the default (section "KV-event placement"). Written 2026-12-12 from the router comparison runs,
 revised the same day after reviewing the final data, and again after step 2 (section "Results after step 2"). Harness and report: `bench/`, page at `docs/index.html` (PR #21). Raw run data is kept locally,
 not committed.
@@ -9,7 +10,7 @@ All numbers come from **emulated workers with uncalibrated placeholder timings**
 under that cost model, not GPU performance. The project has no GPU, so there will be no hardware calibration
 (`docs/PLAN.md` Revision 6): results have to hold across a range of cost parameters instead.
 
-## Beating llm-d precise (2026-12-13, in progress)
+## Beating llm-d precise (2026-12-13)
 
 **Precise's weakness: collapse at the knee.** Simulator, steady state (210 s runs scored from 90 s, so cold-start backlog
 does not count), 8 seeds, 4 pods. When queues form, precise's queue scorer (min-max normalized, weight 2 against prefix 3)
@@ -37,9 +38,32 @@ Mixed prompt sizes: `--prompt-mix 400:4,1600:3,3200:2,8000:1` (tokens:weight, on
 Approaches screened and dropped: an SLO-cost scorer and a cost-spill hybrid (lose locality under overload); precise with an
 absolute queue threshold (better below the knee, still collapses some seeds).
 
-**Cluster** (3 lanes, 120 s, 2 runs per cell, v2 with kvWeight 32): mixed sizes at 32 and 36 req/s are a tie (all ≥ 99%).
-Pending: 40 req/s, equal sizes 24/26, kvWeight 16, longer runs at the knee. Recommendation stays llm-d precise until the
-cluster confirms.
+**Cluster** (3 lanes, 120 s from empty caches, same seed, arms rotated across lanes, 2 runs per cell; goodput %):
+
+| Point | llm-d precise | KV-sticky v2 | KV-sticky v1 |
+|---|---|---|---|
+| mixed sizes, 32 req/s (v2 kvWeight 32) | 99.7 / 100.0 | 100.0 / 99.9 | 99.7 / 100.0 |
+| mixed sizes, 36 req/s (kvWeight 32) | 100.0 / 100.0 | 100.0 / 99.8 | 99.1 / 99.5 |
+| mixed sizes, 40 req/s (kvWeight 32) | 86.6 / 88.5 | 86.0 / 76.7 | 99.2 / 98.9 |
+| mixed sizes, 40 req/s (kvWeight 16) | 78.9 / 83.8 | **98.1 / 99.8** | 88.8 / 98.4 |
+| equal sizes, 24 req/s (kvWeight 32) | 98.1 / 96.8 | 98.4 / 93.3 | 97.1 / 95.5 |
+| equal sizes, 26 req/s (kvWeight 32) | 78.9 / 4.6 | **93.2 / 97.0** | 60.4 / 74.6 |
+| equal sizes, 26 req/s (kvWeight 16) | 41.4 / 94.4 | **96.4 / 86.1** | 75.7 / 19.7 |
+| KV events 0.5 s late, 22 req/s (kvWeight 32) | 98.9 / 98.8 | 99.3 / 99.7 | 99.7 / 99.5 |
+| KV events 2 s late, 22 req/s (kvWeight 32) | 98.1 / 91.3 | 99.3 / 99.2 | 95.5 / 99.6 |
+| 50% of KV events lost, 22 req/s (kvWeight 32) | 94.3 / 95.2 | 97.2 / 98.4 | 95.8 / 67.5 |
+
+Ablation at mixed sizes, 40 req/s: v1 84.7 / 95.7, v1 + local accounting 97.1 / 96.6, v1 + kvWeight 16 97.9 / 85.6.
+Local accounting is the steadier half; the KV weight has to stay small (32 lost the mixed knee: hit rate 75% vs 79%, a pod
+starved of traffic in 38–46 of 90 seconds vs 20–30 for v1).
+
+**Against the pre-registered test** ("beats" = higher capacity at ≥ 95% goodput by more than the spread, in ≥ 2 regimes, no
+worse elsewhere): met for mixed sizes (v2 holds ≥ 98% at 40 req/s, where precise's best run is 83.8%). For equal sizes v2 is
+far ahead on mean (91 vs 68 at 26 req/s) and worst run (86 vs 41; 4.6 in the earlier batch) but dips below 95% in one run, so
+capacity there is not yet shown to be higher. Below the knee and with KV-event faults v2 is no worse.
+
+**Recommendation:** KV-sticky v2 (`bench/arms/kv-sticky2.yaml`, kvWeight 16, local accounting) over llm-d precise. Next:
+longer steady-state runs at both knees (240 s, 3 repeats, running) and disruption tests with v2.
 
 **Disruptions** (cluster, 2 runs each, `bench.disruption`): the bounded ring recovers slowest (about 135–145 s after kill,
 restart-all and scale-down) and drops to 70–86% after scale-down; it wins no scenario. KV-sticky and precise are close:
@@ -186,14 +210,15 @@ Goodput % (TPOT ≤ 100 ms), ×1, 2 runs per cell on different lanes, 120 s each
 
 - **KV events are the win, on the cluster too.** At 24 req/s with traffic split across the two EPP replicas, the default
   collapses (5–8%, hit rate 65%) and the precise scorer holds 98–99% (hit 76%). At TPOT ≤ 200 ms: default 38–41, precise 100.
-- **Our kv-sticky does not beat llm-d's precise scorer** (24 req/s: 97.6 / 93.0 vs 99.1 / 98.1). The simulator had them
+- (Superseded at the knee by "Beating llm-d precise" above.) **Our kv-sticky does not beat llm-d's precise scorer** (24 req/s: 97.6 / 93.0 vs 99.1 / 98.1). The simulator had them
   roughly tied with kv-sticky ahead on this layout; the cluster ranks precise first. With 2 runs per cell this is
   suggestive, not settled, but there is no evidence for kv-sticky.
 - **Capacity is lower than the simulator predicts**: every arm fails at 28 req/s (simulator: kv-sticky ≥ 95% to 26–27).
   Candidate causes: the per-request render call and event processing load, not modelled in the simulator.
-- **Recommendation:** run llm-d's precise prefix-cache scorer (KV events from vLLM) rather than a custom router. Our
-  plugins stay as baselines. Open: a finer rate sweep (22–26) to place each knee, the default with llm-d's
-  cross-replica syncer as a further baseline, and why the cluster knee sits below the simulator's.
+- **Recommendation at the time** (superseded, see "Beating llm-d precise"): run llm-d's precise prefix-cache scorer rather
+  than a custom router. Open: a finer rate sweep (22–26) to place each knee, and why the cluster knee sits below the
+  simulator's. (The llm-d default plus its cross-replica syncer is dropped as a baseline: the comparison that matters
+  is against llm-d's precise prefix cache.)
 
 ## Where we stood before step 2 (20 req/s, 4 emulator pods, 2 EPP replicas, same seed and pod names in every run)
 

@@ -22,11 +22,14 @@ from . import analyze as A
 ARMS = ["random", "llmd-default", "ring-plain", "ring-lf1.1", "ring-lf1.25", "ring-lf2.0", "llmd-precise", "kv-sticky"]
 NAMES = {"random": "Random", "llmd-default": "llm-d default scorers", "ring-plain": "Ring, unbounded",
          "ring-lf1.1": "Bounded ×1.1", "ring-lf1.25": "Bounded ×1.25", "ring-lf2.0": "Bounded ×2.0",
-         "llmd-precise": "llm-d precise (KV events)", "kv-sticky": "KV-sticky (ours, KV events)",
-         "hot-ring": "Bounded ×2.0 + hot-key copies", "kv-sticky2": "KV-sticky v2 (ours)"}
+         "llmd-precise": "llm-d precise (KV events)", "kv-sticky": "KV-sticky v1 (ours, KV events)",
+         "hot-ring": "Bounded ×2.0 + hot-key copies", "kv-sticky2": "KV-sticky v2 (ours)",
+         "kv-sticky-local": "v1 + local accounting", "kv-sticky-kv16": "v1 + KV weight 16"}
 SLOT = {a: i + 1 for i, a in enumerate(ARMS)}          # fixed: colour follows the arm, never its rank
 SLOT["hot-ring"] = SLOT["ring-lf2.0"]                  # the same ring router with step 4.2 added
 SLOT["kv-sticky2"] = SLOT["random"]                    # 8 slots max; random never shares a chart with v2
+SLOT["kv-sticky-local"] = SLOT["ring-lf1.1"]           # ablation arms reuse slots of arms from the original comparison
+SLOT["kv-sticky-kv16"] = SLOT["ring-lf1.25"]
 SIM_POLICY = {"llmd-default": "llmd-default", "precise": "llmd-precise", "kvs-lf1000000": "kv-sticky", "hot-a3-lf2.0": "hot-ring"}
 e = html.escape
 HEAD = 1.2   # headroom beyond the last tick so end-of-bar value labels never clip
@@ -357,11 +360,13 @@ STEPS = [
      "Kill one worker, restart all, scale 4→3 and 4→5, rolling update, on the cluster with 2 runs each. The bounded ring recovers slowest "
      "(about 135–145 s after kill, restart or scale-down) and drops to 70–86% after scale-down. It wins no scenario, so it stays only as a "
      "documented baseline. KV-sticky and llm-d precise are close; each wins one scenario."),
-    ("Find llm-d precise's weakness, then fix ours", "kept: KV-sticky v2",
+    ("Find llm-d precise's weakness, then fix ours", "result: v2 beats precise at the knee",
      "Near capacity, precise can collapse and stay collapsed: once queues form, its queue score spreads prompts away from their cache, "
      "the hit rate falls, prefill demand rises past capacity and the backlog never drains (0% goodput on some simulator seeds). "
      "KV-sticky v2 stays on the cache holder unless it is overloaded, counts its own picks between metric scrapes, and weights load by "
-     "KV usage. Simulator, 8 seeds at the knee: precise 72–85% mean with 0% worst seeds; v2 95–97% mean, worst seed ≥ 89%."),
+     "KV usage (weight 16; 32 was too strong on the cluster). Simulator, 8 seeds at the knee: precise 72–85% mean with 0% worst "
+     "seeds; v2 95–97%. Cluster knees, 2 runs each: mixed sizes 98.1 / 99.8% vs precise 78.9 / 83.8%; equal sizes 96.4 / 86.1% vs "
+     "41.4 / 94.4%. Below the knee they tie."),
 ]
 
 
@@ -400,7 +405,7 @@ def kv_sections(kv_dirs, sim_dir):
                         "prefix scorer and our KV-sticky scorer, both reading the pods' KV-cache events. At 24 req/s every default run "
                         "had traffic split across its two EPP replicas and collapsed; the event-driven routers held. At 28 req/s every "
                         f"router is past capacity. Runs per bar: {min(n.values())}–{max(n.values())}.",
-                        legend(arms) + "<figure>" + hbar_panels(panels, arms, label_w=190) +
+                        legend(arms) + "<figure>" + "".join(hbar_panels(panels[i:i + 3], arms, label_w=190) for i in range(0, len(panels), 3)) +
                         "<figcaption>Bars: mean goodput (TPOT ≤ 100 ms); dots: individual runs on different lanes.</figcaption></figure>" +
                         table(["req/s", "arm", "lane", "repeat", "goodput", "hit rate", "EPP replicas"], rows)))
     cf = pathlib.Path(sim_dir) / "capacity.json" if sim_dir else None
@@ -465,11 +470,11 @@ def beat_precise_sections(sim_file, cluster_dirs):
                         table(["scenario", "router", "seeds", "mean goodput", "worst seed", "hit rate"], trows)))
     docs = []
     for label, dd in cluster_dirs:
-        for f in sorted(glob.glob(str(pathlib.Path(dd) / "*" / "*.json*"))):
+        for f in sorted(glob.glob(str(pathlib.Path(dd) / "*" / "*.json*")) + glob.glob(str(pathlib.Path(dd) / "*.json*"))):
             d = A.read(f)
             d["_wl"] = label
             docs.append(d)
-    arms = [a for a in ("llmd-precise", "kv-sticky2", "kv-sticky") if any(d["arm"] == a for d in docs)]
+    arms = [a for a in ("llmd-precise", "kv-sticky2", "kv-sticky", "kv-sticky-local", "kv-sticky-kv16") if any(d["arm"] == a for d in docs)]
     if docs:
         by = defaultdict(list)
         for d in docs:
@@ -481,10 +486,18 @@ def beat_precise_sections(sim_file, cluster_dirs):
         trows = [[wl, f"{r:g}", NAMES[a], len(by[(wl, r, a)]), f_pct(statistics.mean(s["goodput"] for s in by[(wl, r, a)])),
                   f_pct(min(s["goodput"] for s in by[(wl, r, a)])), f_pct(statistics.mean(s["hit_rate"] for s in by[(wl, r, a)]))]
                  for wl, r in keys for a in arms if by[(wl, r, a)]]
-        figs = "".join(hbar_panels(panels[i:i + 3], arms, label_w=190) for i in range(0, len(panels), 3))
+        groups = []                      # consecutive panels that ran the same arms share one chart, 2 panels per row
+        for (wl, r), pn in zip(keys, panels):
+            ran = tuple(a for a in arms if by[(wl, r, a)])
+            if groups and groups[-1][0] == ran and len(groups[-1][1]) < 2:
+                groups[-1][1].append(pn)
+            else:
+                groups.append((ran, [pn]))
+        figs = "".join(hbar_panels(ps, list(ran), label_w=190) for ran, ps in groups)
         out.append(card("Beating llm-d precise: cluster check",
-                        "Same seed per rate on 3 lanes, arms rotated across lanes, 120 s runs. Labels give the workload and "
-                        "KV-sticky v2's KV weight (the simulator prefers 16; the first cluster batch used 32).",
+                        "Same seed per rate on 3 lanes, arms rotated across lanes, 120 s runs from empty caches, 2 runs per bar. Labels "
+                        "give the workload and KV-sticky v2's KV weight. Ablation: v1 plus one of v2's two changes. KV-event fault "
+                        "runs: 22 req/s, equal sizes, events delayed or dropped by the emulator.",
                         legend(arms) + "<figure>" + figs + "<figcaption>Bars: mean goodput; dots: individual runs.</figcaption></figure>" +
                         table(["workload", "req/s", "router", "runs", "mean goodput", "worst run", "hit rate"], trows)))
     return "".join(out)
@@ -492,7 +505,12 @@ def beat_precise_sections(sim_file, cluster_dirs):
 
 def disruption_section(files):
     from . import disruption as D
-    ss = [D.score(A.read(f)) for f in files]
+    ss = []
+    for f in files:
+        d = A.read(f)
+        sc = D.score(d)
+        sc["n_after"] = sum(1 for r in d["loadgen"]["requests"] if r["at"] >= sc["t_inject"])
+        ss.append(sc)
     if not ss:
         return ""
     arms = [a for a in ("ring-lf2.0", "llmd-precise", "kv-sticky") if any(s["arm"] == a for s in ss)]
@@ -503,7 +521,8 @@ def disruption_section(files):
     mk = lambda key: [{"title": sc, "fmt": f_pct, "xmax": 1.0,
                        "data": {a: agg(by[(sc, a)], lambda s: s[key]) if by[(sc, a)] else (None, []) for a in arms}} for sc in scen]
     rows3 = lambda ps: "".join(hbar_panels(ps[i:i + 3], arms, label_w=190) for i in range(0, len(ps), 3))
-    rows = [[sc, NAMES[a], f_pct(s["baseline"]), f_pct(s["after"]), f_pct(s["dip"]), f"{s['recovery_s']:.0f} s", s["errors_after"]]
+    rows = [[sc, NAMES[a], f_pct(s["baseline"]), f_pct(s["after"]), f_pct(s["dip"]), f"{s['recovery_s']:.0f} s",
+             f"{s['errors_after']} ({100 * s['errors_after'] / max(1, s['n_after']):.2f}%)"]
             for sc in scen for a in arms for s in by[(sc, a)]]
     return card("Disruptions: who recovers fastest",
                 "Cluster, about 70% load, 2 runs per cell. kill-one: delete one worker pod. restart-all: restart every worker. "
@@ -513,9 +532,11 @@ def disruption_section(files):
                 legend(arms) + "<figure><p class='pill'>Goodput after the event</p>" + rows3(mk("after")) +
                 "<p class='pill'>Worst 5-second window</p>" + rows3(mk("dip")) +
                 "<figcaption>The ring wins no scenario. After scale-down it falls to 70% and 86%: removing a pod moves its keys "
-                "onto pods that are already full. KV-sticky holds best through restart-all; precise held better in one rollout run."
+                "onto pods that are already full. KV-sticky holds best through restart-all; precise held better in one rollout run. Errors (table) are streams "
+                "cut when a pod is killed mid-response, at most 1.4% of requests after the event; none failed before the first "
+                "byte, and scaling and rollouts had none."
                 "</figcaption></figure>" +
-                table(["scenario", "router", "baseline", "after", "worst 5 s", "recovery", "errors"], rows))
+                table(["scenario", "router", "baseline", "after", "worst 5 s", "recovery", "errors after the event"], rows))
 
 
 def latest_sections(par_dir, iso_dir, sim_dir):
@@ -726,7 +747,7 @@ def build(r20, r14, notes="", latest=""):
 
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Router comparison on a KServe-style LLM serving path</title><style>{CSS}</style></head><body><div class="viz"><main>
-<h1>Which router keeps goodput up?</h1><p class="sub">Random, llm-d default scorers, plain consistent hashing and bounded-load consistent hashing, behind a real gateway and endpoint picker.</p>
+<h1>Which router keeps goodput up?</h1><p class="sub">From consistent hashing to KV-cache events: our routers against llm-d's scorers, behind a real gateway and endpoint picker. Slides: <a href="slides/goodput.html">Routing for goodput</a> · <a href="demo/">router demo</a>.</p>
 {notes}{latest}<h2>Original comparison (one ring layout, prefill ×1)</h2><p class="sub">The first benchmark: every router on the same 4 pods and the same seed, before the lanes and the simulator existed.</p>{body}{full}{runs}{sims}
 </main></div><div id="tip" role="tooltip"></div><script>{JS}</script></body></html>"""
 
@@ -742,9 +763,12 @@ def main():
     ap.add_argument("--kv", default="results/bench/kv-ab,results/bench/kv-rep", help="KV-event A/B dirs (rate subdirs)")
     ap.add_argument("--failover", default="results/bench/failover", help="disruption runs (bench.disruption)")
     ap.add_argument("--vs-sim", default="results/sim/vsprecise/s7.jsonl", help="steady-state sweep vs llm-d precise")
-    ap.add_argument("--vs-cluster", default="mixed sizes, KV weight 32=results/bench/v2-mix;"
-                    "equal sizes, KV weight 32=results/bench/v2-uni;mixed sizes, KV weight 16=results/bench/v2k16-mix;"
-                    "equal sizes, KV weight 16=results/bench/v2k16-uni", help="label=dir pairs separated by ';' (rate subdirs)")
+    ap.add_argument("--vs-cluster", default=";".join([
+        "mixed sizes, v2 KV weight 32=results/bench/v2-mix", "equal sizes, v2 KV weight 32=results/bench/v2-uni",
+        "mixed sizes, v2 KV weight 16=results/bench/v2k16-mix", "equal sizes, v2 KV weight 16=results/bench/v2k16-uni",
+        "mixed sizes, ablation=results/bench/abl-mix", "KV events 0.5 s late=results/bench/kv-lag2/d0.5",
+        "KV events 2 s late=results/bench/kv-lag2/d2", "50% of KV events lost=results/bench/kv-lag2/drop50"]),
+        help="label=dir pairs separated by ';' (dirs hold rate subdirs or run files)")
     ap.add_argument("--out", default="docs/index.html")
     a = ap.parse_args()
     r20, r14 = A.load_dir(a.r20), (A.load_dir(a.r14) if pathlib.Path(a.r14).exists() else [])

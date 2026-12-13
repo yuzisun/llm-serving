@@ -1,0 +1,38 @@
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+# KV-sticky v2 (epp-plugin/kvsticky): KV-sticky with a KV-usage-weighted load (long prompts weigh more) and local
+# accounting of this replica's picks between metric scrapes (no herding of new prompts). Speculative indexing adds
+# this replica's own recent picks to the index until their events arrive. Simulator policy: kvs-lf1e6-l-k32.
+plugins:
+- type: token-producer
+  parameters:
+    modelName: m
+    vllm:
+      endpointDiscovery: {}
+- type: endpoint-notification-source
+- type: precise-prefix-cache-producer
+  parameters:
+    tokenProcessorConfig:
+      blockSizeTokens: 16
+    speculativeIndexing: true
+    speculativeTTL: 2s
+- type: kv-sticky-scorer
+  parameters: {prefixMatchInfoProducerName: precise-prefix-cache-producer, minMatch: 0.5, kvWeight: 0, localAccounting: true}
+- type: max-score-picker
+- type: metrics-data-source
+  parameters: {scheme: "http", path: "/metrics", insecureSkipVerify: true}
+- type: core-metrics-extractor
+dataLayer:
+  sources:
+  - pluginRef: metrics-data-source
+    extractors:
+    - pluginRef: core-metrics-extractor
+  - pluginRef: endpoint-notification-source
+    extractors:
+    - pluginRef: precise-prefix-cache-producer
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: kv-sticky-scorer
+    weight: 1
+  - pluginRef: max-score-picker
