@@ -38,10 +38,18 @@ def tag_for(scale):
     return f"p{scale:g}x".replace(".", "")
 
 
-def prepare(lane, idx, exp, emu, state):
+def prepare(lane, idx, exp, emu, state, workers=None):
     arm, scale = exp
     ok = R.apply_arm(arm, configmap=f"epp-config-{lane}", deploy=f"epp-{lane}")
     pods = R.live_pods(f"app=bench-emu,lane={lane}")
+    if workers and len(pods) != workers:     # e.g. left at 3 by a scale-down experiment
+        R.sh(f"kubectl scale statefulset emu-{lane} --replicas={workers} && "
+             f"kubectl rollout status statefulset/emu-{lane} --timeout=300s")
+        end = time.time() + 300
+        while len(pods := R.live_pods(f"app=bench-emu,lane={lane}")) != workers and time.time() < end:
+            time.sleep(2)
+        if len(pods) != workers:
+            raise RuntimeError(f"lane {lane}: {len(pods)} workers, want {workers}")
     params = R.reset_emulators(pods, {**emu, "prefill_scale": scale})
     epps = R.live_pods(f"app=bench-epp,lane={lane}")
     state.update(ok=ok, pods=pods, params=params, epps=epps,
@@ -83,6 +91,8 @@ def main():
     ap.add_argument("--repeat-offset", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--emu", default="{}", help="extra JSON emulator overrides applied at reset")
+    ap.add_argument("--workers", type=int, default=4, help="worker pods per lane, enforced before every round")
+    ap.add_argument("--loadgen-args", default="", help='extra load generator flags, e.g. "--prompt-mix 400:4,1600:3"')
     ap.add_argument("--out", default="results/bench/par")
     ap.add_argument("--dry-run", action="store_true", help="print the schedule only")
     a = ap.parse_args()
@@ -101,10 +111,10 @@ def main():
         t0 = time.time()
         states = {l: {} for l, _, _ in slots}
         idx = {l: lanes.index(l) for l, _, _ in slots}
-        errs = run_threads({l: (lambda l=l, e=e: prepare(l, idx[l], e, emu, states[l])) for l, _, e in slots})
+        errs = run_threads({l: (lambda l=l, e=e: prepare(l, idx[l], e, emu, states[l], a.workers)) for l, _, e in slots})
         live = [(l, e) for l, _, e in slots if l not in errs]
         for l, e in live:   # start together: same seed, overlapping load
-            R.start_job(f"bench-{l}", a.rate, a.duration, a.seed, ["--header", f"{HEADER}: {l}"])
+            R.start_job(f"bench-{l}", a.rate, a.duration, a.seed, ["--header", f"{HEADER}: {l}", *a.loadgen_args.split()])
         errs.update(run_threads({l: (lambda l=l: collect(l, idx[l], a, states[l])) for l, _ in live}))
         concurrent = {l: f"{arm}@x{s:g}" for l, _, (arm, s) in slots}
         for l, rep, (arm, scale) in slots:

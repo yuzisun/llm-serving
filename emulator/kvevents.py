@@ -72,5 +72,9 @@ class Publisher:
         self.seq += 1
         self.sent_events += len(events)
 
+    def skip(self):
+        """Account for a batch that was not sent (fault injection), so the subscriber sees a gap."""
+        self.seq += 1
+
     def close(self):
         self.sock.close(linger=0)

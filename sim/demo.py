@@ -28,6 +28,8 @@ KV_ARMS = {"llmd-precise", "kv-sticky"}
 
 
 def policy_name(arm, kv_delay):
+    if arm not in ARMS:                 # a raw simulator policy name (e.g. "cost-h0.5")
+        return arm
     p = ARMS[arm]
     return f"{p}-e{kv_delay:g}" if arm in KV_ARMS else p
 
@@ -47,14 +49,15 @@ def lose_state(policy, epp, pods):
 
 
 def run(arm, pods=4, rate=20.0, duration=120.0, scale=1.0, n_epp=2, split=True, seed=0, kv_delay=0.05,
-        events=(), sample_s=1.0):
+        events=(), sample_s=1.0, prompt_mix="", max_tokens=32, keys=300, hot_share=0.25):
     names = [f"emu-{i}" for i in range(pods)]
     sim = Sim(names, base_params(scale), policy_name(arm, kv_delay), rate=rate, duration=duration, seed=seed,
-              n_epp=n_epp, epp_mode="split" if split else "one")
+              n_epp=n_epp, epp_mode="split" if split else "one", prompt_mix=prompt_mix, max_tokens=max_tokens,
+              keys=keys, hot_share=hot_share)
     sched = list(sim.sched)
     for e in events:
         if e["kind"] == "burst":
-            extra = schedule(300, 0.25, 1.1, e["rate"], min(e["until"], duration), seed + 1000)
+            extra = schedule(keys, hot_share, 1.1, e["rate"], min(e["until"], duration), seed + 1000)
             sched += [(at, k) for at, k in extra if at >= e["t"]]
     sched.sort()
     sim.sched = sched

@@ -166,3 +166,35 @@ def test_kv_policies_run_end_to_end():
         for mode in ("one", "split"):
             d = small(name, epp_mode=mode)
             assert all(r["complete"] for r in d["loadgen"]["requests"])
+
+
+def test_beating_precise_policies_parse_and_run():
+    names = ("cost", "cost-h0.5-w2-c2", "kvh", "kvh-s0.3", "kvs-lf1e6-d2", "kvs-lf1e6-l", "kvs-lf1e6-l-k32",
+             "kvs-lf1e6-l-k32-e1", "precise-q16", "precise-q16-e2")
+    for name in names:
+        assert E.known(name), name
+        d = small(name, epp_mode="split", prompt_mix="400:4,3200:1")
+        assert all(r["complete"] for r in d["loadgen"]["requests"]), name
+    assert not E.known("kvs-lf1e6-k")
+
+
+def test_prompt_mix_gives_each_key_a_fixed_size():
+    from bench.loadgen import key_chars
+    mix = "400:4,1600:3,3200:2,8000:1"
+    sizes = [key_chars(k, 12800, mix) for k in range(300)]
+    assert set(sizes) == {1600, 6400, 12800, 32000}
+    assert sizes == [key_chars(k, 999, mix) for k in range(300)]        # independent of the default size
+    assert key_chars(7, 12800, "") == 12800
+    d = small("precise", prompt_mix=mix)
+    by_key = {}
+    for r in d["loadgen"]["requests"]:
+        by_key.setdefault(r["key"], set()).add(r["prompt_tokens"] // 100)
+    assert all(len(v) == 1 for v in by_key.values())                    # one prompt length per key (± question)
+    assert len({next(iter(v)) for v in by_key.values()}) > 1
+
+
+def test_local_accounting_spreads_simultaneous_new_keys():
+    sim = E.Sim(PODS, E.base_params(), "kvs-lf1e6-l", rate=8, duration=12)
+    sim.engines = {p: FakeCacheEngine(0, 0) for p in PODS}
+    picks = [sim.policy.choose(f"r{i}", sim.key(1000 + i), 0, 0.0, sim) for i in range(4)]
+    assert len(set(picks)) == 4          # all looked idle at the scrape; local counts spread them

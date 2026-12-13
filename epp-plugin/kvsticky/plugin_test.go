@@ -3,6 +3,7 @@ package kvsticky
 import (
 	"context"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 
@@ -112,5 +113,75 @@ func TestRejectsBadParams(t *testing.T) {
 	}
 	if _, err := New("x", Params{LoadFactor: 0.5}); err == nil {
 		t.Fatal("loadFactor < 1 accepted")
+	}
+}
+
+func withMetrics(p *Plugin, name string, m *fwkdl.Metrics, cached, total int) fwksched.Endpoint {
+	md := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "default", Name: name}, Name: name}
+	e := fwksched.NewEndpoint(md, m, nil)
+	e.Put(p.key, attrprefix.NewPrefixCacheMatchInfo(cached, total, 16))
+	return e
+}
+
+func TestKVWeightPrefersTheHolderWithLessPinnedKV(t *testing.T) {
+	for _, tc := range []struct {
+		kvw  float64
+		want string
+	}{{32, "b"}, {0, ""}} {
+		p := mustNew(t, Params{KVWeight: tc.kvw})
+		// both hold the prompt with 4 requests each, but a's requests pin 60% of its KV (long prompts) and b's 10%
+		e := []fwksched.Endpoint{
+			withMetrics(p, "a", &fwkdl.Metrics{RunningRequestsSize: 4, KVCacheUsagePercent: 0.6}, 10, 10),
+			withMetrics(p, "b", &fwkdl.Metrics{RunningRequestsSize: 4, KVCacheUsagePercent: 0.1}, 10, 10),
+		}
+		got, kind := p.Choose(req("k"), e)
+		if kind != "holder" || (tc.want != "" && name(got) != tc.want) {
+			t.Fatalf("kvWeight %v: got %s/%s, want %s/holder", tc.kvw, name(got), kind, tc.want)
+		}
+	}
+}
+
+func TestLocalAccountingSpreadsNewKeysBetweenScrapes(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	mk := func(p *Plugin, scraped time.Time) []fwksched.Endpoint {
+		out := []fwksched.Endpoint{}
+		for i, n := range []string{"a", "b", "c", "d"} {
+			load := 1
+			if i == 0 {
+				load = 0 // a looked idle at the last scrape
+			}
+			out = append(out, withMetrics(p, n, &fwkdl.Metrics{RunningRequestsSize: load, UpdateTime: scraped}, 0, 10))
+		}
+		return out
+	}
+	picks := func(local bool) map[string]int {
+		p := mustNew(t, Params{LocalAccounting: local})
+		clock := t0
+		p.now = func() time.Time { return clock }
+		e := mk(p, t0)
+		n := map[string]int{}
+		for i, k := range []string{"k1", "k2", "k3"} {
+			clock = t0.Add(time.Duration(i+1) * 10 * time.Millisecond) // all before the next scrape
+			s := p.Score(context.Background(), req(k), e)
+			for ep, v := range s {
+				if v == 1 {
+					n[name(ep)]++
+				}
+			}
+		}
+		return n
+	}
+	if n := picks(false); n["a"] != 3 {
+		t.Fatalf("without local accounting all three new keys should herd onto a: %v", n)
+	}
+	if n := picks(true); n["a"] >= 3 {
+		t.Fatalf("local accounting should spread new keys: %v", n)
+	}
+	// a fresh scrape (after the picks) supersedes the local counts
+	p := mustNew(t, Params{LocalAccounting: true})
+	p.now = func() time.Time { return t0 }
+	p.Score(context.Background(), req("k1"), mk(p, t0.Add(-time.Second)))
+	if got, _ := p.Choose(req("k2"), mk(p, t0.Add(time.Second))); name(got) != "a" {
+		t.Fatalf("after a newer scrape a is idle again, got %s", name(got))
 	}
 }

@@ -29,6 +29,21 @@ def key_prefix(k: int, chars: int) -> str:
     return (head + "".join(words))[:chars]
 
 
+def key_chars(k: int, chars: int, mix: str = "") -> int:
+    """Prompt length for key k. Empty mix: every key gets `chars`. Otherwise mix = "tokens:weight,..." (e.g.
+    "400:4,1600:3,3200:2,8000:1"): each key gets one size, picked by a hash of the key (fixed across runs and seeds),
+    at ~4 chars per token."""
+    if not mix:
+        return chars
+    sizes = [(int(t), float(w)) for t, w in (x.split(":") for x in mix.split(","))]
+    u = (zlib.crc32(f"size{k}".encode()) % 100000) / 100000 * sum(w for _, w in sizes)
+    for t, w in sizes:
+        u -= w
+        if u < 0:
+            return 4 * t
+    return 4 * sizes[-1][0]
+
+
 def schedule(n_keys, hot_share, zipf_s, rate, duration, seed):
     rng = random.Random(seed)
     cum = list(accumulate(1.0 / (r ** zipf_s) for r in range(1, n_keys)))
@@ -105,7 +120,7 @@ async def run(a):
     a.t0_wall = time.time()   # wall clock at t=0, to line requests up with injected faults and pod events
     for i, (at, key) in enumerate(sched):
         await asyncio.sleep(max(0.0, t_begin + at - time.monotonic()))
-        prefix = prefixes.setdefault(key, key_prefix(key, a.prompt_chars))
+        prefix = prefixes.setdefault(key, key_prefix(key, key_chars(key, a.prompt_chars, getattr(a, "prompt_mix", ""))))
         body = json.dumps({"model": "m", "stream": True, "max_tokens": a.max_tokens,
                            "messages": [{"role": "user", "content": f"{prefix}\nQuestion {i}: summarise."}]}).encode()
         rec = {"i": i, "key": key, "at": at}
@@ -126,6 +141,7 @@ def main():
     ap.add_argument("--hot-share", type=float, default=0.25)
     ap.add_argument("--zipf", type=float, default=1.1)
     ap.add_argument("--prompt-chars", type=int, default=12800, help="~4 chars per token")
+    ap.add_argument("--prompt-mix", default="", help='per-key prompt sizes "tokens:weight,..." (overrides --prompt-chars)')
     ap.add_argument("--max-tokens", type=int, default=32)
     ap.add_argument("--header", action="append", default=[], help="extra request header 'Name: value' (repeatable)")
     a = ap.parse_args()
