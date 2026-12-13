@@ -10,15 +10,18 @@ What is exact and what is approximate:
     and prefix-cache-scorer (fraction of 64-token prompt blocks in a per-EPP-replica index of its own past picks, no
     eviction at this scale), weights 2/2/3, max-score picker with random ties, metrics refreshed every `scrape_s`.
     Not exact: treat default results as indicative and check them on the cluster.
+  - Screening policies (docs/GOODPUT-PLAN.md step 4): hot-a<a>-lf<f> (router/hotkey.py), score-r<w> (ring as a scorer),
+    scraped-lf<f> (bounded walk on scraped load), sticky[-d<d>]-lf<f> (load-aware first placement, then sticky).
 
     uv run python -m sim.emusim run --policy ring-plain --pods emu-a-0,emu-a-1,emu-a-2,emu-a-3
     uv run python -m sim.emusim validate            # against local cluster runs
-    uv run python -m sim.emusim layouts --policy ring-plain --n 200
+    uv run python -m sim.emusim layouts --policy ring-plain --n 200 [--epp-mode split] [--rate 28]
 """
 import argparse
 import glob
 import heapq
 import json
+import math
 import random
 import re
 import statistics
@@ -35,6 +38,12 @@ POLICIES = {"random": None, "llmd-default": None, "ring-plain": 1e6, "ring-lf2.0
             "ring-lf1.1": 1.1}
 
 
+def parse_param(policy, prefix):
+    """'score-r3' -> 3.0 for prefix 'score-r'; None if the name doesn't match."""
+    m = re.fullmatch(re.escape(prefix) + r"([0-9.e+]+)", policy)
+    return float(m.group(1)) if m else None
+
+
 def parse_hot(policy):
     """'hot-a2-lf2.0' -> (alpha 2.0, load factor 2.0); None for other policies."""
     m = re.fullmatch(r"hot-a([0-9.]+)-lf([0-9.e+]+)", policy)
@@ -42,7 +51,120 @@ def parse_hot(policy):
 
 
 def known(policy):
-    return policy in POLICIES or parse_hot(policy) is not None
+    return (policy in POLICIES or parse_hot(policy) is not None or parse_param(policy, "score-r") is not None
+            or parse_param(policy, "scraped-lf") is not None or parse_sticky(policy) is not None)
+
+
+def parse_sticky(policy):
+    """'sticky-lf2.0' -> (None, 2.0); 'sticky-d2-lf2.0' -> (2, 2.0): candidates limited to the first d ring pods."""
+    m = re.fullmatch(r"sticky(?:-d([0-9]+))?-lf([0-9.e+]+)", policy)
+    return (int(m.group(1)) if m.group(1) else None, float(m.group(2))) if m else None
+
+
+class Scraped:
+    """Pod metrics as an EPP sees them: refreshed every scrape_s, shared by all EPP replicas (same pods, same scrape)."""
+
+    def __init__(self, pods, scrape_s=0.05):
+        self.pods, self.scrape_s, self.snap, self.t = pods, scrape_s, None, -1.0
+
+    def get(self, now, sim):
+        if self.snap is None or now - self.t >= self.scrape_s:
+            self.snap = {p: (len(sim.engines[p].waiting), sim.engines[p].running, sim.engines[p].kv_usage) for p in self.pods}
+            self.t = now
+        return self.snap
+
+
+def ring_order(pods, vnodes=100):
+    """key -> distinct pods clockwise from its home (the plugin's node ids)."""
+    r = HotKeyRouter(vnodes=vnodes)
+    for p in pods:
+        r.add_node(f"default/{p}-rank-0")
+    cache = {}
+
+    def order(key):
+        if key not in cache:
+            cache[key] = [n.split("/", 1)[1].removesuffix("-rank-0") for n in r._walk(key)]
+        return cache[key]
+    return order
+
+
+class RingScorer:
+    """Step 4.1: the ring as one score next to the stock queue and KV scorers (max-score picker). Ring score is 1 at the
+    key's home and halves with each step clockwise. Inputs are the ring and scraped metrics, so EPP replicas agree."""
+
+    def __init__(self, pods, w_ring, rng, w_queue=2.0, w_kv=2.0, falloff=(1.0, 0.5, 0.25, 0.0)):
+        self.pods, self.w, self.wq, self.wk, self.fall, self.rng = pods, w_ring, w_queue, w_kv, falloff, rng
+        self.order, self.m = ring_order(pods), Scraped(pods)
+
+    def choose(self, rid, req, epp, now, sim):
+        m = self.m.get(now, sim)
+        qs = [m[p][0] for p in self.pods]
+        lo, hi = min(qs), max(qs)
+        rank = {p: i for i, p in enumerate(self.order(req["rkey"]))}
+        best, cands = None, []
+        for p in self.pods:
+            q = 1.0 if hi == lo else (hi - m[p][0]) / (hi - lo)
+            ring = self.fall[rank[p]] if rank[p] < len(self.fall) else 0.0
+            sc = self.w * ring + self.wq * q + self.wk * (1.0 - m[p][2])
+            if best is None or sc > best + 1e-12:
+                best, cands = sc, [p]
+            elif abs(sc - best) <= 1e-12:
+                cands.append(p)
+        return self.rng.choice(cands)
+
+    def release(self, rid, epp):
+        pass
+
+
+class Sticky:
+    """Load-aware first placement, then stickiness: a key seen for the first time (by this EPP replica) goes to the
+    least-loaded pod by scraped running + waiting (ties: ring order), and stays there unless that pod is at
+    ceil(lf * (total + 1) / N), in which case this request goes to the least-loaded pod. Per-replica key table, like
+    the default's prefix map. With d set ('sticky-d2-lf2.0'), first placement only considers the key's first d ring
+    pods, so replicas that each see the key first tend to pick from the same small set."""
+
+    def __init__(self, pods, lf, n_epp, d=None):
+        self.pods, self.lf, self.order, self.m = pods, lf, ring_order(pods), Scraped(pods)
+        self.table = [dict() for _ in range(n_epp)]
+        self.d = d or len(pods)   # candidate set: the first d distinct pods clockwise (same on every replica)
+
+    def choose(self, rid, req, epp, now, sim):
+        m = self.m.get(now, sim)
+        load = {p: m[p][0] + m[p][1] for p in self.pods}
+        order = self.order(req["rkey"])
+        least = min(order[:self.d], key=lambda p: load[p])  # min keeps ring order on ties
+        home = self.table[epp].get(req["rkey"])
+        if home is None:
+            self.table[epp][req["rkey"]] = least
+            return least
+        cap = math.ceil(self.lf * (sum(load.values()) + 1) / len(self.pods))
+        if load[home] < cap:
+            return home
+        return min(order, key=lambda p: load[p]) if load[least] >= cap else least
+
+    def release(self, rid, epp):
+        pass
+
+
+class ScrapedBounded:
+    """Step 4.3: bounded clockwise walk where load is the pod's scraped running + waiting requests (worker-global, the
+    same for every EPP replica) instead of the EPP's own in-flight counts. Cap = ceil(lf * mean load + 1)."""
+
+    def __init__(self, pods, lf):
+        self.pods, self.lf, self.order, self.m = pods, lf, ring_order(pods), Scraped(pods)
+
+    def choose(self, rid, req, epp, now, sim):
+        m = self.m.get(now, sim)
+        load = {p: m[p][0] + m[p][1] for p in self.pods}
+        cap = math.ceil(self.lf * (sum(load.values()) + 1) / len(self.pods))
+        order = self.order(req["rkey"])
+        for p in order:
+            if load[p] < cap:
+                return p
+        return min(order, key=lambda p: load[p])
+
+    def release(self, rid, epp):
+        pass
 
 
 class Ring:
@@ -122,8 +244,15 @@ class Sim:
         self.engines = {p: Engine(params) for p in self.pods}
         self.rng = random.Random(seed + 1)
         self.n_epp, self.epp_mode = n_epp, epp_mode
-        hot = parse_hot(policy)
-        if hot:
+        hot, wr, slf = parse_hot(policy), parse_param(policy, "score-r"), parse_param(policy, "scraped-lf")
+        stk = parse_sticky(policy)
+        if stk is not None:
+            self.policy = Sticky(self.pods, stk[1], n_epp, d=stk[0])
+        elif wr is not None:
+            self.policy = RingScorer(self.pods, wr, self.rng)
+        elif slf is not None:
+            self.policy = ScrapedBounded(self.pods, slf)
+        elif hot:
             self.policy = Ring(self.pods, None, n_epp,
                                make=lambda: HotKeyRouter(vnodes=100, alpha=hot[0], load_factor=hot[1]))
         elif policy == "random":
@@ -283,7 +412,8 @@ def cmd_layouts(a):
     for j in range(a.n):
         tag = "".join(rng.choice("bcdfghjklmnpqrstvwxz2456789") for _ in range(5))
         pods = [f"emu-{tag}-{i}" for i in range(4)]
-        doc = simulate(a.policy, pods, a.scale, rate=a.rate, duration=a.duration, seed=a.seed)
+        doc = simulate(a.policy, pods, a.scale, rate=a.rate, duration=a.duration, seed=a.seed,
+                       n_epp=a.epp, epp_mode=a.epp_mode)
         st = layout_stats(pods)
         rows.append({"pods": pods, "goodput": goodput(doc), "goodput_150": goodput(doc, 0.150),
                      "hit": A.summarize(doc)["hit_rate"], **{k: st[k] for k in ("max_share", "hot_pod_share")}})
@@ -291,7 +421,7 @@ def cmd_layouts(a):
             print(f"  {j + 1}/{a.n}", flush=True)
     gs = sorted(r["goodput"] for r in rows)
     q = lambda p: gs[min(len(gs) - 1, int(p * len(gs)))]
-    print(f"{a.policy} x{a.scale:g} rate {a.rate}: goodput over {a.n} layouts: min {100 * gs[0]:.1f} p10 {100 * q(.1):.1f} "
+    print(f"{a.policy} ({a.epp_mode} EPP) x{a.scale:g} rate {a.rate}: goodput over {a.n} layouts: min {100 * gs[0]:.1f} p10 {100 * q(.1):.1f} "
           f"median {100 * q(.5):.1f} p90 {100 * q(.9):.1f} max {100 * gs[-1]:.1f}")
     if a.out:
         with open(a.out, "w") as fh:
@@ -320,8 +450,8 @@ def main():
         p.add_argument("--rate", type=float, default=20)
         p.add_argument("--duration", type=float, default=120)
         p.add_argument("--seed", type=int, default=0)
-    r.add_argument("--epp", type=int, default=2)
-    r.add_argument("--epp-mode", choices=["one", "split"], default="one")
+        p.add_argument("--epp", type=int, default=2)
+        p.add_argument("--epp-mode", choices=["one", "split"], default="one")
     a = ap.parse_args()
     {"run": cmd_run, "validate": cmd_validate, "layouts": cmd_layouts}[a.cmd](a)
 
