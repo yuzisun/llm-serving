@@ -97,3 +97,72 @@ def test_new_policies_run_end_to_end():
         for mode in ("one", "split"):
             d = small(name, epp_mode=mode)
             assert all(r["complete"] for r in d["loadgen"]["requests"])
+
+
+class FakeCacheEngine(FakeEngine):
+    def __init__(self, waiting, running, cache=()):
+        super().__init__(waiting, running)
+        self.cache = {h: 0 for h in cache}
+
+
+def test_kv_view_is_delayed_and_shared():
+    sim = FakeSim({p: (0, 0) for p in PODS})
+    sim.engines = {p: FakeCacheEngine(0, 0) for p in PODS}
+    view = E.KVView(PODS, event_s=0.05, delay_s=0.1)
+    assert view.get(0.0, sim)[PODS[0]] == frozenset()
+    sim.engines[PODS[0]].cache = {7: 0}
+    assert 7 not in view.get(0.06, sim)[PODS[0]]       # published at 0.06, visible from 0.16
+    assert 7 in view.get(0.17, sim)[PODS[0]]
+
+
+def test_kv_sticky_prefers_least_loaded_holder_and_spills_at_cap():
+    pol = E.KVSticky(PODS, 1.5, n_epp=2, delay_s=0.0)
+    req = {"rkey": "k", "eblocks": [1, 2, 3, 4]}
+    sim = FakeSim({})
+    sim.engines = {PODS[0]: FakeCacheEngine(0, 3, [1, 2, 3, 4]), PODS[1]: FakeCacheEngine(0, 1, [1, 2]),
+                   PODS[2]: FakeCacheEngine(0, 0), PODS[3]: FakeCacheEngine(0, 2)}
+    # holders: pod0 (4/4 blocks) and pod1 (2/4 >= half); pod1 is less loaded; idle pod2 holds nothing
+    assert pol.choose(0, req, 0, 0.0, sim) == PODS[1]
+    # the other replica sees the same holders from the shared view
+    assert pol.choose(1, req, 1, 0.0, sim) == PODS[1]
+    pol2 = E.KVSticky(PODS, 1.0, n_epp=1, delay_s=0.0)
+    sim.engines[PODS[1]].running = 3       # cap = ceil(1.0 * 9 / 4) = 3: both holders at cap -> least-loaded pod
+    assert pol2.choose(2, req, 0, 0.0, sim) == PODS[2]
+
+
+def test_kv_sticky_remembers_own_placements_until_events_arrive():
+    pol = E.KVSticky(PODS, 1e6, n_epp=1, delay_s=10.0)
+    req = {"rkey": "k", "eblocks": [1, 2]}
+    sim = FakeSim({})
+    sim.engines = {p: FakeCacheEngine(0, 0) for p in PODS}
+    first = pol.choose(0, req, 0, 0.0, sim)
+    sim.engines[first].running = 2         # busier now, but the key sticks via the pending record
+    assert pol.choose(1, req, 0, 0.5, sim) == first
+
+
+def test_balanced_router_spreads_popular_keys_and_replicas_agree():
+    from router.balanced import BalancedRouter
+    rs = [BalancedRouter(vnodes=50, alpha=1.0, load_factor=1e6, rebalance_every=50, slack=0.3) for _ in range(2)]
+    nodes = [f"n{i}" for i in range(4)]
+    for r in rs:
+        for n in nodes:
+            r.add_node(n)
+    import random
+    rng = random.Random(0)
+    keys = [f"k{i}" for i in range(8)]
+    for i in range(4000):
+        k = rng.choice(keys)
+        r = rs[i % 2]
+        r.acquire(i, k)
+        r.release(i)
+    a, b = rs[0].assigned, rs[1].assigned
+    assert a and set(a) == set(b)
+    assert sum(a[k][0] == b[k][0] for k in a) >= len(a) - 1
+    assert len({a[k][0] for k in a}) == 4  # 8 equal keys over 4 nodes use every node
+
+
+def test_kv_policies_run_end_to_end():
+    for name in ("precise", "kvs-lf2.0", "bal-a3-lf2.0-s0.3"):
+        for mode in ("one", "split"):
+            d = small(name, epp_mode=mode)
+            assert all(r["complete"] for r in d["loadgen"]["requests"])

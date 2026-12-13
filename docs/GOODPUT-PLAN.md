@@ -1,6 +1,7 @@
 # Plan: beat the llm-d default scorers on goodput
 
-Status: steps 1 and 2 done; steps 4.1, 4.2 and 4.3 screened in the simulator (section "Step 4 screen"). Written 2026-12-12 from the router comparison runs,
+Status: steps 1 and 2 done; steps 4.1, 4.2 and 4.3 screened in the simulator (section "Step 4 screen"). KV-event
+placement screened and chosen as the next cluster candidate (section "KV-event placement"). Written 2026-12-12 from the router comparison runs,
 revised the same day after reviewing the final data, and again after step 2 (section "Results after step 2"). Harness and report: `bench/`, page at `docs/index.html` (PR #21). Raw run data is kept locally,
 not committed.
 
@@ -89,6 +90,55 @@ worth porting.
 - **Next candidate:** sticky placement whose table is the same on every replica, e.g. a load-aware first choice that is
   deterministic (from the ring candidates plus scraped load), or a key→pod table shared through the pod
   (`x-served-by` / KV events). It should keep the single-EPP gain without the split collapse.
+
+## KV-event placement (simulator, 2026-12-12)
+
+### Deterministic balancing without shared state does not work (`router/balanced.py`, policy `bal-…`)
+Each replica estimates key shares and periodically assigns popular keys to pods so assigned share is even. Greedy
+balancing reaches 98.4 with one EPP but replicas agree on only 46% of traffic, so split drops to 72.6; ring-first
+balancing agrees on 92% (split ≈ one EPP ≈ 95) but balances no better than the hot-key ring. Split goodput tracks
+agreement (92% → 95, 79% → 91, 46% → 73). Balancing request *share* is also the wrong target:
+**under load the winners keep the hot key on one pod** (sticky and the default send all 812 hot-key requests to one pod:
+cheap cache hits stay on a fast pod, expensive misses go elsewhere; request counts end up 1254/1028/508/529). Hot-key copies
+(step 4.2) work against this past the knee.
+
+### Shared cache state from KV events
+Policies read a `KVView`: each pod's cached prefix blocks as published by KV events (every 50 ms, visible to every EPP
+replica after a delay, default 50 ms).
+- `precise`: stand-in for llm-d's precise prefix-cache scorer (queue 2 / KV 2 / prefix 3, prefix from KV events).
+- `kvs-lf<f>` (KV-sticky): go to the least-loaded pod holding ≥ half the key's prefix blocks (plus pods this replica sent
+  the key to in the last 2 s, before its events arrive), unless that pod is at the cap; otherwise, or with no holder, the
+  least-loaded pod. Ties by ring order.
+
+**Capacity at ≥ 95% goodput** (req/s, worst of 3 seeds, lane-d layout, ×1):
+
+| policy | one EPP | split |
+|---|---|---|
+| hot-key ring (our best so far) | 18 | 18 |
+| llm-d default | 24 | 18 |
+| precise (llm-d scorers + KV events) | 24 | 25 |
+| **KV-sticky, no cap** | **26** | **27** |
+
+At 28 req/s (3 seeds): KV-sticky 89.0 / 85.2 (one / split), precise 61.4 / 56.2 (one seed collapses), default 69.5 / 0.8.
+
+Other layouts and prefill costs (single seed, goodput by rate):
+- Lanes a and b, ×1: KV-sticky and precise both ≥ 96 at 26 req/s in both modes; the default is 82 (one) / 9 (split).
+  At 28, precise is ahead on lane b (89/84 vs 88/76).
+- ×2: precise holds 95 to 14 req/s, KV-sticky 98 to 12. ×0.5: both ≥ 96 to 44 req/s; the default split fails at 44.
+
+Conclusions:
+- **KV events are the lever.** Both event-driven policies remove the split-EPP collapse and beat the default in both
+  topologies; the gain over the default is largest when traffic splits (+7–9 req/s) and ~2 req/s with one EPP.
+- **KV-sticky vs llm-d's own precise scorer is roughly a tie**: KV-sticky ahead on lane d at ×1 (and much steadier past
+  the knee), precise ahead at ×2 and on lane b at 28. "Beats llm-d" now means beating precise, not the default.
+- **Event lag matters**: at 28 req/s split, KV-sticky falls from 85 to 58 at 0.5 s lag and to 0 at 2 s (precise collapses
+  sooner). The cluster version needs event lag well under 100 ms; measure it.
+
+### Cluster plan
+1. Emulator emits vLLM-format KV events (ZMQ, the schema llm-d-router v1.1.0 `pkg/kvevents` consumes).
+2. Arm "precise": stock llm-d precise prefix-cache scorer on those events.
+3. Arm "kv-sticky": our plugin reading the same event index.
+4. Lanes: default vs precise vs kv-sticky, rate sweep around 22–28 req/s, both EPP topologies.
 
 ## Where we stood before step 2 (20 req/s, 4 emulator pods, 2 EPP replicas, same seed and pod names in every run)
 
