@@ -3,6 +3,8 @@
     uv run python -m emulator.server --port 8000 [--calibration emulator/calibration.json]
 
 Stdlib only (asyncio streams, HTTP/1.1, chunked SSE). OTel spans are not implemented yet.
+With --kv-events-port, publishes vLLM-format KV-cache events over ZMQ (emulator/kvevents.py; needs pyzmq + msgpack) and
+serves /v1/completions/render and /v1/chat/completions/render (token ids, for llm-d's token-producer).
 """
 import argparse
 import asyncio
@@ -30,6 +32,15 @@ def load_params(path):
     return Params(**{k: v for k, v in cal.items() if k in keys}), cal.get("startup_s", [0])
 
 
+def prompt_text(req, chat):
+    """The text the emulator tokenizes for a request (chat: message contents concatenated, no template)."""
+    if chat:
+        return "".join(m.get("content", "") if isinstance(m.get("content", ""), str) else
+                       "".join(c.get("text", "") for c in m["content"] if isinstance(c, dict))
+                       for m in req.get("messages", []))
+    return str(req.get("prompt", ""))
+
+
 def override(base, req):
     """Params for a reset: any Params field replaces the base value; prefill_scale multiplies the base prefill cost."""
     fields = {k: v for k, v in req.items() if k in Params.__dataclass_fields__}
@@ -39,14 +50,26 @@ def override(base, req):
 
 
 class Server:
-    def __init__(self, params, startup_s=0.0, cache_config_info=False):
+    def __init__(self, params, startup_s=0.0, cache_config_info=False, kv=None):
         self.base = self.params = params
         self.cache_config_info = cache_config_info
-        self.engine, self.metrics = Engine(params), Metrics(MODEL, cache_config_info)
+        self.kv = kv                                   # kvevents.Publisher or None
+        self.engine, self.metrics = self.new_engine(params), Metrics(MODEL, cache_config_info)
         self.t0, self.startup_s = time.monotonic(), startup_s
         self.wake, self.streams = asyncio.Event(), {}   # seq id -> asyncio.Queue
         self.served_by = os.environ.get("POD_NAME") or socket.gethostname()
         self.draining = False
+
+    def new_engine(self, params):
+        e = Engine(params)
+        if self.kv:
+            e.kv_events = []
+        return e
+
+    def flush_kv(self):
+        if self.kv and self.engine.kv_events:
+            self.kv.publish(self.engine.kv_events)
+            self.engine.kv_events.clear()
 
     async def shutdown(self, srv, timeout):
         """SIGTERM, like vLLM's uvicorn: stop accepting connections, let in-flight requests finish (up to `timeout`)."""
@@ -79,6 +102,7 @@ class Server:
                     pass
                 continue
             await asyncio.sleep(dt)
+            self.flush_kv()          # blocks stored/evicted in this step are visible once it ends
             for ev in events:
                 if ev.done:
                     self.metrics.on_finish(ev.seq)
@@ -115,10 +139,17 @@ class Server:
                     req = json.loads(body or b"{}")
                     self.params = override(self.base, req)
                     self.cache_config_info = bool(req.get("cache_config_info", self.cache_config_info))
-                    self.engine, self.metrics = Engine(self.params), Metrics(MODEL, self.cache_config_info)
+                    self.engine, self.metrics = self.new_engine(self.params), Metrics(MODEL, self.cache_config_info)
+                    if self.kv:
+                        self.kv.publish([("cleared",)])
                     out = {"reset": True, "params": dataclasses.asdict(self.params),
                            "cache_config_info": self.cache_config_info}
                     await self.reply(writer, 200, json.dumps(out), "application/json")
+            elif method == "POST" and path in ("/v1/chat/completions/render", "/v1/completions/render"):
+                chat = path.startswith("/v1/chat")
+                toks = tokenize(prompt_text(json.loads(body or b"{}"), chat))
+                out = {"token_ids": toks} if chat else [{"token_ids": toks}]
+                await self.reply(writer, 200, json.dumps(out), "application/json")
             elif method == "POST" and path in ("/v1/chat/completions", "/v1/completions"):
                 if not self.ready:
                     await self.reply(writer, 503, '{"error":"starting"}', "application/json")
@@ -159,7 +190,7 @@ class Server:
 
     async def completion(self, reader, writer, path, req):
         chat = path.endswith("chat/completions")
-        text = "".join(m.get("content", "") for m in req.get("messages", [])) if chat else str(req.get("prompt", ""))
+        text = prompt_text(req, chat)
         max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 16)
         tokens = tokenize(text)
         bs = self.params.block_size
@@ -230,8 +261,8 @@ class Server:
                 "usage": self.usage(seq, n)}
 
 
-async def serve(params, startup_s, host="127.0.0.1", port=8000, cache_config_info=False):
-    s = Server(params, startup_s, cache_config_info)
+async def serve(params, startup_s, host="127.0.0.1", port=8000, cache_config_info=False, kv=None):
+    s = Server(params, startup_s, cache_config_info, kv)
     driver = asyncio.create_task(s.drive())
     srv = await asyncio.start_server(s.handle, host, port)
     return s, srv, driver
@@ -250,13 +281,23 @@ def main():
                     help="on SIGTERM, seconds to let in-flight requests finish (keep below terminationGracePeriodSeconds)")
     ap.add_argument("--cache-config-info", action="store_true", default=os.environ.get("EMU_CACHE_CONFIG_INFO") == "1",
                     help="expose vllm:cache_config_info (changes llm-d prefix-index auto-tuning)")
+    ap.add_argument("--kv-events-port", type=int, default=int(os.environ.get("EMU_KV_EVENTS_PORT", 0)),
+                    help="publish vLLM KV-cache events on this ZMQ PUB port (0 = off; vLLM/llm-d default 5557)")
+    ap.add_argument("--kv-events-model", default=os.environ.get("EMU_KV_EVENTS_MODEL", "m"),
+                    help="model name in the event topic; must equal the requests' `model` (block keys are seeded with it)")
     a = ap.parse_args()
     params, startups = load_params(a.calibration)
     params = override(params, {"prefill_scale": a.prefill_scale})
     startup = a.startup_s if a.startup_s is not None else random.Random(a.seed).choice(startups)
 
     async def run():
-        s, srv, _ = await serve(params, startup, a.host, a.port, a.cache_config_info)
+        kv = None
+        if a.kv_events_port:
+            from .kvevents import Publisher
+            pod = os.environ.get("POD_NAME") or socket.gethostname()
+            kv = Publisher(a.kv_events_port, pod, a.kv_events_model, params.block_size)
+            print(f"KV events on tcp://*:{a.kv_events_port} topic {kv.topic.decode()}", flush=True)
+        s, srv, _ = await serve(params, startup, a.host, a.port, a.cache_config_info, kv)
         print(f"emulator on {a.host}:{a.port}, ready in {startup}s", flush=True)
         term = asyncio.Event()
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, term.set)   # PID 1 ignores SIGTERM otherwise

@@ -1,7 +1,7 @@
 # Plan: beat the llm-d default scorers on goodput
 
 Status: steps 1 and 2 done; steps 4.1, 4.2 and 4.3 screened in the simulator (section "Step 4 screen"). KV-event
-placement screened and chosen as the next cluster candidate (section "KV-event placement"). Written 2026-12-12 from the router comparison runs,
+placement screened and run on the cluster: llm-d's precise prefix scorer beats the default (section "KV-event placement"). Written 2026-12-12 from the router comparison runs,
 revised the same day after reviewing the final data, and again after step 2 (section "Results after step 2"). Harness and report: `bench/`, page at `docs/index.html` (PR #21). Raw run data is kept locally,
 not committed.
 
@@ -134,11 +134,30 @@ Conclusions:
 - **Event lag matters**: at 28 req/s split, KV-sticky falls from 85 to 58 at 0.5 s lag and to 0 at 2 s (precise collapses
   sooner). The cluster version needs event lag well under 100 ms; measure it.
 
-### Cluster plan
-1. Emulator emits vLLM-format KV events (ZMQ, the schema llm-d-router v1.1.0 `pkg/kvevents` consumes).
-2. Arm "precise": stock llm-d precise prefix-cache scorer on those events.
-3. Arm "kv-sticky": our plugin reading the same event index.
-4. Lanes: default vs precise vs kv-sticky, rate sweep around 22–28 req/s, both EPP topologies.
+### On the cluster (2026-12-13)
+Built: emulator v5 publishes vLLM-format KV events (ZMQ PUB :5557, `emulator/kvevents.py`) and serves `/v1/*/render`;
+arm `llmd-precise` = stock token-producer + precise-prefix-cache-producer + prefix-cache-scorer with the default
+queue/KV scorers (2/2/3); arm `kv-sticky` = our `kv-sticky-scorer` (`epp-plugin/kvsticky`) on the same producer, with
+speculative indexing (2 s). All lanes publish events whatever the arm.
+
+Goodput % (TPOT ≤ 100 ms), ×1, 2 runs per cell on different lanes, 120 s each; EPP split = requests per EPP replica:
+
+| req/s | llm-d default | llm-d precise | kv-sticky |
+|---|---|---|---|
+| 20 | 79.9, 98.2 | 100, 100 | 100, 99.9 |
+| 24 | **8.0, 5.1** (both split) | **99.1, 98.1** (both split) | 97.6 (one EPP), 93.0 (split) |
+| 28 | 4.3, 0.2 | 0.0, 11.1 | 10.5, 20.9 |
+
+- **KV events are the win, on the cluster too.** At 24 req/s with traffic split across the two EPP replicas, the default
+  collapses (5–8%, hit rate 65%) and the precise scorer holds 98–99% (hit 76%). At TPOT ≤ 200 ms: default 38–41, precise 100.
+- **Our kv-sticky does not beat llm-d's precise scorer** (24 req/s: 97.6 / 93.0 vs 99.1 / 98.1). The simulator had them
+  roughly tied with kv-sticky ahead on this layout; the cluster ranks precise first. With 2 runs per cell this is
+  suggestive, not settled, but there is no evidence for kv-sticky.
+- **Capacity is lower than the simulator predicts**: every arm fails at 28 req/s (simulator: kv-sticky ≥ 95% to 26–27).
+  Candidate causes: the per-request render call and event processing load, not modelled in the simulator.
+- **Recommendation:** run llm-d's precise prefix-cache scorer (KV events from vLLM) rather than a custom router. Our
+  plugins stay as baselines. Open: a finer rate sweep (22–26) to place each knee, the default with llm-d's
+  cross-replica syncer as a further baseline, and why the cluster knee sits below the simulator's.
 
 ## Where we stood before step 2 (20 req/s, 4 emulator pods, 2 EPP replicas, same seed and pod names in every run)
 

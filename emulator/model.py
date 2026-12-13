@@ -85,6 +85,8 @@ class Engine:
         self.aborted = 0
         self.prefill_tokens = 0   # prompt tokens actually computed (cache misses + recomputed last token)
         self.prefill_seconds = 0.0   # step time spent on those tokens
+        # KV-cache events (vLLM BlockStored / BlockRemoved), drained by the server; None = not recorded
+        self.kv_events: list | None = None
 
     # ---- capacity -------------------------------------------------------------------
     @property
@@ -151,6 +153,8 @@ class Engine:
             while need > self.p.kv_blocks - self.used_blocks:
                 victim = next(h for h, r in self.cache.items() if r == 0)
                 del self.cache[victim]
+                if self.kv_events is not None:
+                    self.kv_events.append(("removed", victim))
             s.private = need
             self.private_total += need
             s.cached_tokens = matched * bs
@@ -162,13 +166,17 @@ class Engine:
 
     def _promote(self, s: Seq) -> None:
         """Prompt prefill done: its full blocks become shareable cache entries."""
-        for h in s.hashes[len(s.held):]:
+        bs = self.p.block_size
+        for i in range(len(s.held), len(s.hashes)):
+            h = s.hashes[i]
             s.private -= 1
             self.private_total -= 1
             if h in self.cache:
                 continue            # someone cached the same block meanwhile; ours is freed
             self.cache[h] = 1
             s.held.append(h)
+            if self.kv_events is not None:   # parent is the previous block in the chain (already cached)
+                self.kv_events.append(("stored", h, s.hashes[i - 1] if i else None, s.tokens[i * bs:(i + 1) * bs]))
 
     # ---- one scheduler iteration ----------------------------------------------------
     @property
