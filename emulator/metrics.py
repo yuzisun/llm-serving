@@ -28,7 +28,8 @@ class Histogram:
 
 
 class Metrics:
-    def __init__(self, model):
+    def __init__(self, model, cache_config_info=False):
+        self.cache_config_info = cache_config_info
         self.labels = f'model_name="{model}",engine="0"'
         h = Histogram
         self.queue = h("vllm:request_queue_time_seconds", "Time in the waiting queue")
@@ -59,8 +60,22 @@ class Metrics:
             ("vllm:prompt_tokens_total", "counter", self.prompt_tokens),
             ("vllm:generation_tokens_total", "counter", self.gen_tokens),
             ("emulator:requests_aborted_total", "counter", engine.aborted),
+            ("emulator:prefill_tokens_total", "counter", engine.prefill_tokens),
+            ("emulator:prefill_seconds_total", "counter", engine.prefill_seconds),
         ]
+        p = engine.p
         out = []
+        if self.cache_config_info:
+            # Real vLLM exposes this. Off by default: llm-d's approximate-prefix producer auto-tunes its per-pod
+            # index size from it, which changes the default scorers' behaviour versus the earlier runs.
+            out += ["# TYPE vllm:cache_config_info gauge",
+                    f'vllm:cache_config_info{{block_size="{p.block_size}",num_gpu_blocks="{p.kv_blocks}",'
+                    f'enable_prefix_caching="True"}} 1']
+        out += [
+            "# TYPE emulator:params_info gauge",
+            f'emulator:params_info{{prefill_per_token_s="{p.prefill_per_token_s}",step_base_s="{p.step_base_s}",'
+            f'step_per_seq_s="{p.step_per_seq_s}",max_num_seqs="{p.max_num_seqs}"}} 1',
+        ]
         for name, typ, v in g:
             out += [f"# TYPE {name} {typ}", f"{name}{{{L}}} {v}"]
         for h in (self.queue, self.ttft, self.tpot, self.e2e):

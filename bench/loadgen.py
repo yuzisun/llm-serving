@@ -41,6 +41,22 @@ def schedule(n_keys, hot_share, zipf_s, rate, duration, seed):
         out.append((t, key))
 
 
+def record_usage(rec, line):
+    """Copy the emulator's per-request attribution (cache hit tokens, prefill it decoded alongside) into rec."""
+    try:
+        u = json.loads(line[5:])["usage"]
+    except (ValueError, KeyError, TypeError):
+        return
+    if not u:
+        return
+    rec["prompt_tokens"] = u.get("prompt_tokens")
+    rec["cached_tokens"] = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
+    emu = u.get("emulator") or {}
+    for k in ("served_by", "co_prefill_tokens", "queue_s"):
+        if k in emu:
+            rec.setdefault(k, emu[k])
+
+
 async def one(host, port, path, body, rec):
     t0 = time.monotonic()
     rec["start"] = t0
@@ -51,8 +67,10 @@ async def one(host, port, path, body, rec):
         await w.drain()
         status = int((await r.readline()).split()[1])
         rec["status"] = status
-        while (await r.readline()) not in (b"\r\n", b""):
-            pass
+        while (h := await r.readline()) not in (b"\r\n", b""):
+            k, _, v = h.decode(errors="replace").partition(":")
+            if k.strip().lower() == "x-served-by":
+                rec["served_by"] = v.strip()
         n, last, done = 0, t0, False
         while True:
             line = await r.readline()
@@ -61,6 +79,9 @@ async def one(host, port, path, body, rec):
             if line.startswith(b"data:"):
                 if b"[DONE]" in line:
                     done = True
+                    continue
+                if b'"usage"' in line:   # final usage chunk: not a token
+                    record_usage(rec, line)
                     continue
                 n += 1
                 last = time.monotonic()

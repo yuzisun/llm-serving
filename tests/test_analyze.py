@@ -64,3 +64,27 @@ def test_epp_split_prefers_framework_counter_and_handles_missing():
     assert analyze.summarize(d)["epp_split"] == [50, 20]
     assert analyze.summarize(doc([req(40, 0.1)]))["epp_split"] == [40]      # falls back to router_acquire_total
     assert analyze.summarize(doc([req(40, 0.1)], epp_before={}, epp_after={"e": {}}))["epp_split"] is None
+
+
+def test_attribution_uses_ring_home_and_emulator_ground_truth():
+    from bench.loadgen import key_prefix
+    pods = {"emu-a": {"success": 1, "prefix_hits": 0, "prefix_queries": 1},
+            "emu-b": {"success": 1, "prefix_hits": 0, "prefix_queries": 1}}
+    ring = analyze.ring_for(("emu-a", "emu-b"))
+    home = {k: analyze.home_pod(ring, analyze.router_key(key_prefix(k, 12800))) for k in range(2)}
+    assert set(home.values()) <= {"emu-a", "emu-b"}
+    other = {p: ({"emu-a", "emu-b"} - {p}).pop() for p in ("emu-a", "emu-b")}
+    reqs = [req(31, 0.5, key=0, served_by=home[0], prompt_tokens=100, cached_tokens=96, co_prefill_tokens=0),
+            req(32, 0.5, key=1, served_by=home[1], prompt_tokens=100, cached_tokens=96, co_prefill_tokens=0),
+            req(33, 0.5, tpot=0.3, key=1, served_by=other[home[1]], prompt_tokens=100, cached_tokens=0,
+                co_prefill_tokens=4000)]
+    a = analyze.summarize(doc(reqs, pods=pods))["attribution"]
+    assert a["n"] == 3 and abs(a["off_home"] - 1 / 3) < 1e-9
+    assert a["off_home_hit"] == 0 and a["home_hit"] == 1
+    assert a["co_prefill_bad_tpot"] == 4000 and a["co_prefill_ok_tpot"] == 0
+
+
+def test_router_key_matches_plugin_derivation():
+    assert analyze.router_key("abc") == "\x00user:abc\n"
+    assert len(analyze.router_key("x" * 9000)) == 513
+    assert analyze.summarize(doc([req(31, 0.5)]))["attribution"] is None

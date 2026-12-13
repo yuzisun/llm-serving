@@ -6,9 +6,12 @@ Stdlib only (asyncio streams, HTTP/1.1, chunked SSE). OTel spans are not impleme
 """
 import argparse
 import asyncio
+import dataclasses
 import json
+import os
 import pathlib
 import random
+import socket
 import time
 import traceback
 import uuid
@@ -26,11 +29,22 @@ def load_params(path):
     return Params(**{k: v for k, v in cal.items() if k in keys}), cal.get("startup_s", [0])
 
 
+def override(base, req):
+    """Params for a reset: any Params field replaces the base value; prefill_scale multiplies the base prefill cost."""
+    fields = {k: v for k, v in req.items() if k in Params.__dataclass_fields__}
+    if "prefill_scale" in req:
+        fields["prefill_per_token_s"] = base.prefill_per_token_s * float(req["prefill_scale"])
+    return dataclasses.replace(base, **fields)
+
+
 class Server:
-    def __init__(self, params, startup_s=0.0):
-        self.engine, self.metrics = Engine(params), Metrics(MODEL)
-        self.params, self.t0, self.startup_s = params, time.monotonic(), startup_s
+    def __init__(self, params, startup_s=0.0, cache_config_info=False):
+        self.base = self.params = params
+        self.cache_config_info = cache_config_info
+        self.engine, self.metrics = Engine(params), Metrics(MODEL, cache_config_info)
+        self.t0, self.startup_s = time.monotonic(), startup_s
         self.wake, self.streams = asyncio.Event(), {}   # seq id -> asyncio.Queue
+        self.served_by = os.environ.get("POD_NAME") or socket.gethostname()
 
     def now(self):
         return time.monotonic()
@@ -83,9 +97,14 @@ class Server:
             elif method == "POST" and path == "/admin/reset":
                 if self.engine.has_work:
                     await self.reply(writer, 409, '{"error":"requests in flight"}', "application/json")
-                else:   # fresh cache and counters, e.g. between benchmark arms
-                    self.engine, self.metrics = Engine(self.params), Metrics(MODEL)
-                    await self.reply(writer, 200, '{"reset":true}', "application/json")
+                else:   # fresh cache and counters, e.g. between benchmark arms; optional JSON overrides
+                    req = json.loads(body or b"{}")
+                    self.params = override(self.base, req)
+                    self.cache_config_info = bool(req.get("cache_config_info", self.cache_config_info))
+                    self.engine, self.metrics = Engine(self.params), Metrics(MODEL, self.cache_config_info)
+                    out = {"reset": True, "params": dataclasses.asdict(self.params),
+                           "cache_config_info": self.cache_config_info}
+                    await self.reply(writer, 200, json.dumps(out), "application/json")
             elif method == "POST" and path in ("/v1/chat/completions", "/v1/completions"):
                 if not self.ready:
                     await self.reply(writer, 503, '{"error":"starting"}', "application/json")
@@ -120,7 +139,8 @@ class Server:
 
     async def reply(self, w, code, text, ctype="text/plain"):
         data = text.encode()
-        w.write(f"HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
+        w.write(f"HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {len(data)}\r\n"
+                f"x-served-by: {self.served_by}\r\nConnection: close\r\n\r\n".encode() + data)
         await w.drain()
 
     async def completion(self, reader, writer, path, req):
@@ -139,7 +159,8 @@ class Server:
         stream = bool(req.get("stream"))
         try:
             if stream:
-                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n"
+                             b"x-served-by: " + self.served_by.encode() + b"\r\nConnection: close\r\n\r\n")
             n = 0
             while n < max_tokens:
                 get = asyncio.ensure_future(q.get())
@@ -151,12 +172,15 @@ class Server:
                 n = ev.token_index
                 if stream:
                     await self.chunk(writer, self.sse(sid, chat, " tok", ev.done))
-            if stream:
+            if stream:   # usage chunk (OpenAI include_usage shape) carries the cache and stall attribution
+                obj = {"id": sid, "object": "chat.completion.chunk" if chat else "text_completion", "model": MODEL,
+                       "choices": [], "usage": self.usage(seq, n)}
+                await self.chunk(writer, f"data: {json.dumps(obj)}\n\n")
                 await self.chunk(writer, "data: [DONE]\n\n")
                 writer.write(b"0\r\n\r\n")
                 await writer.drain()
             else:
-                body = json.dumps(self.full(sid, chat, n, len(tokens)))
+                body = json.dumps(self.full(sid, chat, n, seq))
                 await self.reply(writer, 200, body, "application/json")
         except ConnectionError:
             pass
@@ -178,15 +202,22 @@ class Server:
                "choices": [{"index": 0, **delta, "finish_reason": "length" if done else None}]}
         return f"data: {json.dumps(obj)}\n\n"
 
-    def full(self, sid, chat, n, pt):
+    def usage(self, seq, n):
+        pt = len(seq.tokens)
+        return {"prompt_tokens": pt, "completion_tokens": n, "total_tokens": pt + n,
+                "prompt_tokens_details": {"cached_tokens": seq.cached_tokens},
+                "emulator": {"served_by": self.served_by, "co_prefill_tokens": seq.co_prefill_tokens,
+                             "queue_s": round(seq.scheduled - seq.arrived, 4)}}
+
+    def full(self, sid, chat, n, seq):
         c = {"index": 0, "finish_reason": "length"}
         c.update({"message": {"role": "assistant", "content": " tok" * n}} if chat else {"text": " tok" * n})
         return {"id": sid, "object": "chat.completion" if chat else "text_completion", "model": MODEL, "choices": [c],
-                "usage": {"prompt_tokens": pt, "completion_tokens": n, "total_tokens": pt + n}}
+                "usage": self.usage(seq, n)}
 
 
-async def serve(params, startup_s, host="127.0.0.1", port=8000):
-    s = Server(params, startup_s)
+async def serve(params, startup_s, host="127.0.0.1", port=8000, cache_config_info=False):
+    s = Server(params, startup_s, cache_config_info)
     driver = asyncio.create_task(s.drive())
     srv = await asyncio.start_server(s.handle, host, port)
     return s, srv, driver
@@ -199,12 +230,17 @@ def main():
     ap.add_argument("--calibration", default=str(CAL))
     ap.add_argument("--startup-s", type=float, help="override; default samples calibration startup_s")
     ap.add_argument("--seed", type=int)
+    ap.add_argument("--prefill-scale", type=float, default=float(os.environ.get("EMU_PREFILL_SCALE", 1.0)),
+                    help="multiply calibrated prefill cost per token (sensitivity runs)")
+    ap.add_argument("--cache-config-info", action="store_true", default=os.environ.get("EMU_CACHE_CONFIG_INFO") == "1",
+                    help="expose vllm:cache_config_info (changes llm-d prefix-index auto-tuning)")
     a = ap.parse_args()
     params, startups = load_params(a.calibration)
+    params = override(params, {"prefill_scale": a.prefill_scale})
     startup = a.startup_s if a.startup_s is not None else random.Random(a.seed).choice(startups)
 
     async def run():
-        _, srv, _ = await serve(params, startup, a.host, a.port)
+        _, srv, _ = await serve(params, startup, a.host, a.port, a.cache_config_info)
         print(f"emulator on {a.host}:{a.port}, ready in {startup}s", flush=True)
         await srv.serve_forever()
     asyncio.run(run())

@@ -115,3 +115,16 @@ def test_deterministic():
             e.add(str(i), toks(48 + i, str(i % 3)), 6, i * 0.01)
         return drain(e)[0], e.prefix_hits
     assert run() == run()
+
+
+def test_prefill_counters_and_co_prefill_attribution():
+    p = Params(kv_blocks=512)
+    e = Engine(p)
+    a = e.add("a", toks(40, "a"), 50, 0.0)       # long decode
+    t, _ = e.step(0.0)                            # a prefills
+    t2, _ = e.step(t)                             # a decoding
+    b = e.add("b", toks(1000, "b"), 2, t + t2)    # a miss arrives while a decodes
+    drain(e, t + t2)
+    assert e.prefill_tokens == 40 + 1000
+    assert abs(e.prefill_seconds - p.prefill_per_token_s * 1040) < 1e-9
+    assert a.co_prefill_tokens == 1000 and b.co_prefill_tokens == 0
