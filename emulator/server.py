@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import random
+import signal
 import socket
 import time
 import traceback
@@ -45,13 +46,23 @@ class Server:
         self.t0, self.startup_s = time.monotonic(), startup_s
         self.wake, self.streams = asyncio.Event(), {}   # seq id -> asyncio.Queue
         self.served_by = os.environ.get("POD_NAME") or socket.gethostname()
+        self.draining = False
+
+    async def shutdown(self, srv, timeout):
+        """SIGTERM, like vLLM's uvicorn: stop accepting connections, let in-flight requests finish (up to `timeout`)."""
+        self.draining = True
+        srv.close()
+        deadline = self.now() + timeout
+        while (self.streams or self.engine.has_work) and self.now() < deadline:
+            await asyncio.sleep(0.05)
+        return not (self.streams or self.engine.has_work)
 
     def now(self):
         return time.monotonic()
 
     @property
     def ready(self):
-        return self.now() - self.t0 >= self.startup_s
+        return not self.draining and self.now() - self.t0 >= self.startup_s
 
     async def drive(self):
         while True:
@@ -94,6 +105,9 @@ class Server:
                 await self.reply(writer, 200 if self.ready else 503, "ready\n" if self.ready else "starting\n")
             elif method == "GET" and path == "/metrics":
                 await self.reply(writer, 200, self.metrics.render(self.engine), "text/plain; version=0.0.4")
+            elif method == "POST" and path == "/admin/crash":   # E2: abrupt process death (container restarts)
+                await self.reply(writer, 200, '{"crash":true}', "application/json")
+                asyncio.get_running_loop().call_later(0.05, os._exit, 1)
             elif method == "POST" and path == "/admin/reset":
                 if self.engine.has_work:
                     await self.reply(writer, 409, '{"error":"requests in flight"}', "application/json")
@@ -232,6 +246,8 @@ def main():
     ap.add_argument("--seed", type=int)
     ap.add_argument("--prefill-scale", type=float, default=float(os.environ.get("EMU_PREFILL_SCALE", 1.0)),
                     help="multiply calibrated prefill cost per token (sensitivity runs)")
+    ap.add_argument("--drain-timeout", type=float, default=float(os.environ.get("EMU_DRAIN_TIMEOUT", 45)),
+                    help="on SIGTERM, seconds to let in-flight requests finish (keep below terminationGracePeriodSeconds)")
     ap.add_argument("--cache-config-info", action="store_true", default=os.environ.get("EMU_CACHE_CONFIG_INFO") == "1",
                     help="expose vllm:cache_config_info (changes llm-d prefix-index auto-tuning)")
     a = ap.parse_args()
@@ -240,9 +256,14 @@ def main():
     startup = a.startup_s if a.startup_s is not None else random.Random(a.seed).choice(startups)
 
     async def run():
-        _, srv, _ = await serve(params, startup, a.host, a.port, a.cache_config_info)
+        s, srv, _ = await serve(params, startup, a.host, a.port, a.cache_config_info)
         print(f"emulator on {a.host}:{a.port}, ready in {startup}s", flush=True)
-        await srv.serve_forever()
+        term = asyncio.Event()
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, term.set)   # PID 1 ignores SIGTERM otherwise
+        await term.wait()
+        print(f"SIGTERM: draining {len(s.streams)} in-flight", flush=True)
+        clean = await s.shutdown(srv, a.drain_timeout)
+        print(f"drained={clean}, exiting", flush=True)
     asyncio.run(run())
 
 

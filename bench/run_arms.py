@@ -12,7 +12,7 @@ import subprocess
 import time
 import urllib.request
 
-NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v2"
+NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v4"
 URL = "http://llm-gateway.default.svc.cluster.local/v1/chat/completions"
 ARMS = pathlib.Path(__file__).with_name("arms")
 
@@ -67,11 +67,11 @@ def epp_pods():
     return live_pods("app=epp")
 
 
-def scrape_epp():
+def scrape_epp(pods=None, port_base=20100):
     out, procs = {}, []
-    pods = epp_pods()
+    pods = epp_pods() if pods is None else pods
     for i, p in enumerate(pods):
-        port = 20100 + i
+        port = port_base + i
         procs.append(subprocess.Popen(f"kubectl port-forward pod/{p} {port}:9090", shell=True,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     time.sleep(4)
@@ -79,7 +79,7 @@ def scrape_epp():
         for i, p in enumerate(pods):
             for attempt in range(4):
                 try:
-                    t = urllib.request.urlopen(f"http://localhost:{20100 + i}/metrics", timeout=10).read().decode()
+                    t = urllib.request.urlopen(f"http://localhost:{port_base + i}/metrics", timeout=10).read().decode()
                     break
                 except Exception:
                     if attempt == 3:
@@ -94,17 +94,17 @@ def scrape_epp():
     return out
 
 
-def apply_arm(arm):
+def apply_arm(arm, configmap="epp-config", deploy="epp"):
     cfg = (ARMS / f"{arm}.yaml").read_text()
-    sh("kubectl create configmap epp-config --dry-run=client -o yaml --from-file=config.yaml=/dev/stdin | kubectl apply -f -",
+    sh(f"kubectl create configmap {configmap} --dry-run=client -o yaml --from-file=config.yaml=/dev/stdin | kubectl apply -f -",
        input=cfg)
-    sh("kubectl rollout restart deploy/epp && kubectl rollout status deploy/epp --timeout=240s")
+    sh(f"kubectl rollout restart deploy/{deploy} && kubectl rollout status deploy/{deploy} --timeout=240s")
     time.sleep(8)
-    logs = sh("kubectl logs deploy/epp --tail=400", check=False)
+    logs = sh(f"kubectl logs deploy/{deploy} --tail=400", check=False)
     return "parsed config" in logs
 
 
-def run_job(name, rate, duration, seed):
+def start_job(name, rate, duration, seed, extra_args=()):
     sh(f"kubectl delete job {name} --ignore-not-found --wait=true")
     job = f"""apiVersion: batch/v1
 kind: Job
@@ -119,12 +119,20 @@ spec:
       containers:
       - name: loadgen
         image: {NS_IMG}
-        args: [--url, "{URL}", --rate, "{rate}", --duration, "{duration}", --seed, "{seed}"]
+        args: [--url, "{URL}", --rate, "{rate}", --duration, "{duration}", --seed, "{seed}"{"".join(f', "{x}"' for x in extra_args)}]
         resources: {{requests: {{cpu: "1", memory: 512Mi}}}}
 """
     sh("kubectl apply -f -", input=job)
+
+
+def wait_job(name, duration):
     sh(f"kubectl wait --for=condition=complete job/{name} --timeout={int(duration) + 240}s", check=False)
     return json.loads(sh(f"kubectl logs job/{name}").strip().splitlines()[-1])
+
+
+def run_job(name, rate, duration, seed):
+    start_job(name, rate, duration, seed)
+    return wait_job(name, duration)
 
 
 def main():
