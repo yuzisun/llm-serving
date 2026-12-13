@@ -59,7 +59,10 @@ def test_streaming_chat_returns_max_tokens_chunks_and_done():
         events = [l for l in decode_chunks(body).split("\n\n") if l]
         assert events[-1] == "data: [DONE]"
         chunks = [json.loads(e[6:]) for e in events[:-1]]
+        usage = chunks.pop()["usage"]
         assert len(chunks) == 5 and chunks[-1]["choices"][0]["finish_reason"] == "length"
+        assert usage["completion_tokens"] == 5 and usage["prompt_tokens_details"]["cached_tokens"] == 0
+        assert b"x-served-by: " in head
     run(t)
 
 
@@ -162,4 +165,35 @@ def test_admin_reset_clears_cache_and_counters_but_refuses_when_busy():
         r2, w2 = await http(port, "POST", "/admin/reset")
         assert b" 409 " in (await r2.read()).split(b"\r\n")[0]
         w.close()
+    run(t)
+
+
+def test_usage_reports_cached_tokens_and_served_by():
+    async def t(s, port):
+        s.served_by = "emu-0"
+        bodies = []
+        for _ in range(2):
+            r, w = await http(port, "POST", "/v1/completions", {"prompt": "z" * 400, "max_tokens": 2})
+            bodies.append(json.loads((await r.read()).partition(b"\r\n\r\n")[2]))
+        u0, u1 = (b["usage"] for b in bodies)
+        assert u0["prompt_tokens_details"]["cached_tokens"] == 0
+        assert u1["prompt_tokens_details"]["cached_tokens"] == 96   # 100 tokens -> 6 full blocks of 16
+        assert u1["emulator"]["served_by"] == "emu-0"
+    run(t)
+
+
+def test_reset_applies_prefill_scale_and_cache_config_info():
+    async def t(s, port):
+        code, text = await get(port, "/metrics")
+        assert "vllm:cache_config_info" not in text
+        r, w = await http(port, "POST", "/admin/reset", {"prefill_scale": 2, "cache_config_info": True})
+        out = json.loads((await r.read()).partition(b"\r\n\r\n")[2])
+        assert out["params"]["prefill_per_token_s"] == FAST.prefill_per_token_s * 2
+        assert s.engine.p.prefill_per_token_s == FAST.prefill_per_token_s * 2
+        code, text = await get(port, "/metrics")
+        assert 'vllm:cache_config_info{block_size="16",num_gpu_blocks="256"' in text
+        assert "emulator:prefill_tokens_total" in text
+        r, w = await http(port, "POST", "/admin/reset", {})   # scale is relative to the base, not cumulative
+        await r.read()
+        assert s.engine.p.prefill_per_token_s == FAST.prefill_per_token_s
     run(t)

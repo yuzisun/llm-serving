@@ -55,6 +55,7 @@ class Seq:
     held: list[int] = field(default_factory=list)   # cached block hashes this seq references
     private: int = 0                                # non-cache blocks reserved
     cached_tokens: int = 0
+    co_prefill_tokens: int = 0                      # prefill tokens in steps where this seq was decoding
     prefill_left: int = 0
     out: int = 0
     scheduled: float | None = None
@@ -82,6 +83,8 @@ class Engine:
         self.prefix_queries = 0   # prompt tokens looked up at admission
         self.prefix_hits = 0      # of which served from cache
         self.aborted = 0
+        self.prefill_tokens = 0   # prompt tokens actually computed (cache misses + recomputed last token)
+        self.prefill_seconds = 0.0   # step time spent on those tokens
 
     # ---- capacity -------------------------------------------------------------------
     @property
@@ -189,6 +192,10 @@ class Engine:
                 break
         decoding_now = list(self.decoding)
         dt = self.p.step_base_s + self.p.step_per_seq_s * len(decoding_now) + self.p.prefill_per_token_s * ptoks
+        self.prefill_tokens += ptoks
+        self.prefill_seconds += self.p.prefill_per_token_s * ptoks
+        for s in decoding_now:
+            s.co_prefill_tokens += ptoks
         end, events = now + dt, []
         for s in decoding_now + newly_done:
             s.out += 1

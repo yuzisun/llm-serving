@@ -32,4 +32,7 @@ def test_end_to_end_against_emulator_records_ttft_tpot_and_hits():
     assert len(recs) > 30 and all(r["complete"] for r in recs)
     assert all(r["ttft"] > 0 and r["tpot"] > 0 and r["tokens"] == 6 for r in recs)
     assert s.engine.prefix_hits > 0   # repeated keys reuse the prefix cache
+    assert all(r["served_by"] == s.served_by and r["prompt_tokens"] > 0 for r in recs)
+    assert any(r["cached_tokens"] > 0 for r in recs) and any(r["cached_tokens"] == 0 for r in recs)
+    assert all(r["co_prefill_tokens"] >= 0 for r in recs)
     json.dumps(recs)

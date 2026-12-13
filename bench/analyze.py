@@ -7,6 +7,11 @@ import gzip
 import json
 import pathlib
 from collections import defaultdict
+from functools import lru_cache
+
+from router.ring import VirtualNodeRouter
+
+from .loadgen import key_prefix
 
 WARM, SLO_TTFT, SLO_TPOT, WINDOW = 30.0, 2.0, 0.100, 10.0
 
@@ -41,6 +46,58 @@ def epp_split(doc):
     return None
 
 
+def router_key(content, key_bytes=512, salt=""):
+    """The bounded-load-ch plugin's key for a one-message chat request (epp-plugin/blch/plugin.go keyOf)."""
+    return salt + "\x00" + ("user:" + content + "\n")[:key_bytes]
+
+
+@lru_cache(maxsize=None)
+def ring_for(pods, vnodes=100):
+    """Python reference ring over the EPP's endpoint ids. llm-d-router v1.1.0 names endpoints "<ns>/<pod>-rank-<i>"
+    (datastore.createEndpointNamespacedName); hash parity with Go is pinned by test vectors. Checked on the cluster:
+    the unbounded ring's placements matched this recomputation for 100% of requests."""
+    r = VirtualNodeRouter(vnodes=vnodes)
+    for p in pods:
+        r.add_node(f"default/{p}-rank-0")
+    return r
+
+
+def home_pod(ring, key):
+    return ring.route(key).split("/", 1)[1].removesuffix("-rank-0")
+
+
+def attribution(doc, win):
+    """Per-request ground truth from the emulator (served_by, cached_tokens, co_prefill_tokens), compared with the
+    key's home on the ring. None for runs recorded before the instrumentation."""
+    rs = [r for r in win if r.get("complete") and r.get("served_by") and r.get("prompt_tokens")]
+    if not rs:
+        return None
+    ring = ring_for(tuple(sorted(doc["pods"])))
+    chars = doc["loadgen"].get("args", {}).get("prompt_chars", 12800)
+    homes = {}
+    for r in rs:
+        if r["key"] not in homes:
+            homes[r["key"]] = home_pod(ring, router_key(key_prefix(r["key"], chars)))
+    hit = lambda r: r["cached_tokens"] >= 0.5 * r["prompt_tokens"]
+    off = [r for r in rs if r["served_by"] != homes[r["key"]]]
+    bad_tpot = [r for r in rs if r.get("tpot", 0.0) > SLO_TPOT]
+    ok_tpot = [r for r in rs if r.get("tpot", 0.0) <= SLO_TPOT]
+    co = lambda xs: mean([r.get("co_prefill_tokens") for r in xs])
+    per_pod = defaultdict(lambda: [0, 0])
+    for r in rs:
+        per_pod[r["served_by"]][0] += 1
+        per_pod[r["served_by"]][1] += hit(r)
+    return {
+        "n": len(rs),
+        "hit_rate": sum(map(hit, rs)) / len(rs),
+        "off_home": len(off) / len(rs),
+        "off_home_hit": sum(map(hit, off)) / len(off) if off else None,
+        "home_hit": mean([hit(r) for r in rs if r not in off]),
+        "co_prefill_bad_tpot": co(bad_tpot), "co_prefill_ok_tpot": co(ok_tpot),
+        "pod_hit_rate": {p: h / n for p, (n, h) in sorted(per_pod.items())},
+    }
+
+
 def summarize(doc, warm=WARM):
     reqs = doc["loadgen"]["requests"]
     win = [r for r in reqs if r["at"] >= warm]
@@ -71,6 +128,7 @@ def summarize(doc, warm=WARM):
         "spill_rate": spill / acq if acq else None, "spilled": spill, "overflow": over,
         "timeline": [(w * WINDOW, wins[w][1] / wins[w][0] if wins[w][0] else None) for w in range(horizon)],
         "cdf": [ttft[int(i * (len(ttft) - 1) / 199)] for i in range(200)] if len(ttft) > 1 else ttft,
+        "attribution": attribution(doc, win),
     }
 
 

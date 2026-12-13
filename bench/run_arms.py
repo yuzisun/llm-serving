@@ -12,7 +12,7 @@ import subprocess
 import time
 import urllib.request
 
-NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v1"
+NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v2"
 URL = "http://llm-gateway.default.svc.cluster.local/v1/chat/completions"
 ARMS = pathlib.Path(__file__).with_name("arms")
 
@@ -36,18 +36,31 @@ def pod_py(pod, code):
     return sh(f"kubectl exec {pod} -- python -c \"{code}\"")
 
 
-def reset_emulators(pods):
+def reset_emulators(pods, overrides=None):
+    """Fresh cache and counters on every pod; `overrides` (e.g. {"prefill_scale": 2}) changes the cost model in place,
+    so sensitivity runs keep the same pods (and ring layout). Returns the params each pod reports."""
+    code = ("import sys,urllib.request as u;print(u.urlopen(u.Request('http://localhost:8000/admin/reset',"
+            "data=sys.argv[1].encode())).read().decode())")
+    out = {}
     for p in pods:
-        out = pod_py(p, "import urllib.request as u;print(u.urlopen(u.Request('http://localhost:8000/admin/reset',data=b'')).read().decode())")
-        assert "reset" in out, out
+        r = subprocess.run(["kubectl", "exec", p, "--", "python", "-c", code, json.dumps(overrides or {})],
+                           check=True, capture_output=True, text=True).stdout
+        assert "reset" in r, r
+        out[p] = json.loads(r).get("params")
+    return out
 
 
 def pod_counters(pod):
     t = pod_py(pod, "import urllib.request as u;print(u.urlopen('http://localhost:8000/metrics').read().decode())")
-    g = lambda n: float(re.search(rf"^{re.escape(n)}\{{[^}}]*\}} (\S+)$", t, re.M).group(1))
+    def g(n, default=None):
+        m = re.search(rf"^{re.escape(n)}\{{[^}}]*\}} (\S+)$", t, re.M)
+        if m is None and default is not None:
+            return default
+        return float(m.group(1))
     return {"success": g("vllm:request_success_total"), "prefix_hits": g("vllm:prefix_cache_hits_total"),
             "prefix_queries": g("vllm:prefix_cache_queries_total"), "aborted": g("emulator:requests_aborted_total"),
-            "queue_sum": g("vllm:request_queue_time_seconds_sum"), "queue_count": g("vllm:request_queue_time_seconds_count")}
+            "queue_sum": g("vllm:request_queue_time_seconds_sum"), "queue_count": g("vllm:request_queue_time_seconds_count"),
+            "prefill_tokens": g("emulator:prefill_tokens_total", -1.0), "prefill_s": g("emulator:prefill_seconds_total", -1.0)}
 
 
 def epp_pods():
@@ -123,7 +136,10 @@ def main():
     ap.add_argument("--repeat-offset", type=int, default=0, help="first repeat index (to add repeats to an existing run)")
     ap.add_argument("--seed", type=int, default=0, help="same workload seed for every arm")
     ap.add_argument("--out", default="results/bench")
+    ap.add_argument("--emu", default="{}", help='JSON emulator overrides applied at reset, e.g. \'{"prefill_scale": 2}\'')
+    ap.add_argument("--tag", default="", help="suffix for output file names, e.g. p2x")
     a = ap.parse_args()
+    emu = json.loads(a.emu)
     sh("scripts/guard-context.sh")
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -134,14 +150,14 @@ def main():
             t0 = time.time()
             ok = apply_arm(arm)
             pods = emulator_pods()
-            reset_emulators(pods)
+            params = reset_emulators(pods, emu)
             epp_before = scrape_epp()
             res = run_job(f"bench-{re.sub('[^a-z0-9]', '-', arm)}", a.rate, a.duration, a.seed)
             time.sleep(3)
             doc = {"arm": arm, "repeat": rep, "config_parsed": ok, "rate": a.rate, "duration": a.duration,
-                   "seed": a.seed, "pods": {p: pod_counters(p) for p in emulator_pods()},
+                   "seed": a.seed, "emu_overrides": emu, "emu_params": params, "tag": a.tag, "pods": {p: pod_counters(p) for p in emulator_pods()},
                    "epp_before": epp_before, "epp_after": scrape_epp(), "loadgen": res}
-            (out / f"{arm}-r{rep}.json").write_text(json.dumps(doc))
+            (out / f"{arm}{'-' + a.tag if a.tag else ''}-r{rep}.json").write_text(json.dumps(doc))
             reqs = res["requests"]
             good = sum(1 for r in reqs if r.get("complete"))
             print(f"[{arm} r{rep}] {len(reqs)} reqs, {good} complete, {time.time() - t0:.0f}s", flush=True)
