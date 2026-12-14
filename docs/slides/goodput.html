@@ -37,13 +37,13 @@ This talk covers three things. First, the cluster and the path a request takes. 
 |||
 ### What we found
 
-- **KV-cache events** are the big win: when traffic splits, the llm-d default drops to 3–8%; event-driven routers hold 97–99%
+- **KV-cache events** are the big win: when traffic splits, the llm-d default drops to 3–12%; event-driven routers hold 97–99%
 - Hash rings lose: layout-dependent, slow to recover from disruptions
 - 240 s runs, 20 req/s: llm-d default 68% → our ring 95% → our KV-sticky ==100%==
 - The agent loop caught its own false win; long runs now gate every claim
 
 ::: notes
-If you remember one slide, this is it. The rest of the talk shows how each of these conclusions was reached, measured and in one case corrected. The 3 to 8 percent is the llm-d default at 24 requests per second with traffic split across its two replicas; the event-driven routers held 97 to 99 percent at the same point. The long-run line is 240 second runs scored from 90 seconds: the llm-d default is the baseline, and each later number is one of our routing steps. At 24 requests per second the same three read 3, 85 and 98 percent.
+If you remember one slide, this is it. The rest of the talk shows how each of these conclusions was reached, measured and in one case corrected. The 3 to 12 percent is the llm-d default at 24 requests per second with traffic split across its two replicas; the event-driven routers held 97 to 99 percent at the same point. The long-run line is 240 second runs scored from 90 seconds: the llm-d default is the baseline, and each later number is one of our routing steps. At 24 requests per second the same three read 8, 85 and 98 percent.
 :::
 
 ---
@@ -235,9 +235,9 @@ This is the brief's "define the workload and topology precisely" in one place. *
 | 8 | 100% | 253 (63) | 67 | 6 (5%) | 0.04 / 0.87 s | 15 / 50 ms | 0.15 s |
 | 16 | 98.7% | 523 (131) | 49 | 18 (14%) | 0.07 / 1.14 s | 21 / 108 ms | 0.20 s |
 | 20 | 67.6% | 641 (160) | 16 | 64 (50%) | 0.54 / 2.67 s | 74 / 202 ms | 0.88 s |
-| 24 | 3.3% | 760 (190) | 7 | 202 (158%) | 3.38 / 8.90 s | 151 / 230 ms | 7.10 s |
+| 24 | 7.5% | 771 (193) | 7 | 183 (143%) | 2.85 / 8.25 s | 141 / 241 ms | 5.98 s |
 
-- From 16 to 24 req/s: throughput +45%, per-user speed −87%, TTFT p99 ×8: overload costs ==latency, not throughput==
+- From 16 to 24 req/s: throughput +47%, per-user speed −85%, TTFT p99 ×7: overload costs ==latency, not throughput==
 - The knee comes at 14–50% of decode slots: ==prefill compute==, not batch size, is the bottleneck · errors 0% throughout
 - Same rates with our KV-sticky: 100 / 100 / 100 / 98% goodput (later slides show each step)
 
@@ -881,8 +881,8 @@ kicker: Step 11
 |---|---|---|---|---|
 | Equal sizes 16 req/s | 98.7 | 99.4 | 100 | 100 |
 | Equal sizes 20 req/s | 46–89 (mean 68) | 94–96 | ==100== | ==99.9== |
-| Equal sizes 24 req/s | 3.3 | 80–89 | ==97–99== | ==98–99== |
-| Equal sizes 24 req/s, first 30 s | 21 | 41–53 | 29–36 | 26–33 |
+| Equal sizes 24 req/s | 3–12 (mean 8) | 80–89 | ==97–99== | ==98–99== |
+| Equal sizes 24 req/s, first 30 s | 0–21 | 41–53 | 29–36 | 26–33 |
 | Equal sizes 26 req/s | — | — | 59–90 (mean 74) | 32–83 (mean 55) |
 | Mixed sizes 40 req/s | — | — | 95–99 (mean 97) | 97–100 (mean 99) |
 

@@ -10,7 +10,7 @@ below is one change in our router, measured against it.</p>
 <ol style="margin:0;padding-left:20px">
 <li><b>KV-cache events are the biggest improvement.</b> When the pods publish which prompt blocks they hold, every endpoint-picker
 replica routes on the same cache state. Long cluster runs (240 s, scored from 90 s), with traffic split across the two replicas:
-at 20 req/s the llm-d default holds 68% goodput, our bounded ring 95%, our KV-sticky 100%; at 24 req/s 3%, 85% and 98%.
+at 20 req/s the llm-d default holds 68% goodput, our bounded ring 95%, our KV-sticky 100%; at 24 req/s 8%, 85% and 98%.
 KV-sticky reads the events through llm-d's KV-event block index and adds its own placement rule.</li>
 <li><b>KV-sticky v2 ties v1 in steady state.</b> An earlier claim that v2 wins at the knee came from 120 s runs scored from 30 s:
 they include the warm-up from empty caches. In long runs v2 is ahead at 40 req/s with mixed prompt sizes (99 vs 97%) and behind

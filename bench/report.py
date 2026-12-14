@@ -369,7 +369,7 @@ STEPS = [
      "(later shown to be mostly warm-up)."),
     ("Long runs: every step holds; v2 ≈ v1", "claim narrowed",
      "240 s runs scored from 90 s, equal sizes: at 20 req/s llm-d default 68%, ring 95%, KV-sticky v1 100%, v2 99.9%; at 24 req/s "
-     "3%, 85%, 98%, 98%. v1 and v2 tie in steady state: v2 is ahead at 40 req/s mixed (99 vs 97%), behind at 26 req/s equal "
+     "8%, 85%, 98%, 98%. v1 and v2 tie in steady state: v2 is ahead at 40 req/s mixed (99 vs 97%), behind at 26 req/s equal "
      "(55 vs 74%), within run-to-run spread. The 120 s knee gap for v2 came from the warm-up."),
 ]
 
