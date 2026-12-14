@@ -448,8 +448,9 @@ kicker: Step 11
 | Equal sizes 26 req/s | — | — | 59–90 (mean 74) | 32–83 (mean 55) |
 | Mixed sizes 40 req/s | — | — | 95–99 (mean 97) | 97–100 (mean 99) |
 
-- Steady state: default → ring → KV-sticky each ==raise the knee==; v2 matches v1, it does not beat it
-- v2's 120 s knee win was mostly warm-up · **Agent's next iteration:** a v2 change that helps at 26 req/s equal sizes
+- Steady state: default → ring → KV-sticky each ==raise the knee==; v2 is slightly ahead with mixed sizes, behind at 26 req/s equal
+- Earlier 120 s runs showed v2 ahead at capacity; in 240 s steady-state runs that gap mostly disappears
+- **Agent's next iteration:** a v2 change that helps at 26 req/s with equal sizes
 
 ::: notes
 Two runs per cell at 16 to 24, three to five at 26 and 40, all from empty caches and scored from 90 seconds, with both EPP replicas splitting traffic. The 120 second runs scored from 30 seconds, so they mixed the warm-up into the result: in the first seconds every prompt is uncached and the cluster is far past capacity, so a little duplicated prefill becomes a big queue. The ring warms up fastest because its placement needs no cache information. In steady state the order is clear: the default's per-replica guesses collapse first, the ring holds longer, and both KV-sticky versions hold to 24. Between v1 and v2 the long runs are mixed: v2 is ahead with mixed prompt sizes at 40, behind with equal sizes at 26, and the spread between runs is wider than the gap. One lesson for every capacity number on this page: run long and score after the warm-up.
