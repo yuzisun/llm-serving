@@ -161,6 +161,12 @@ uv run python -m bench.run_parallel --lanes a,b,c \
 #   mixed prompt sizes: add --loadgen-args "--prompt-mix 400:4,1600:3,3200:2,8000:1"
 #   prefill cost sweep: add --scales 0.5,1,2
 
+# Autoscaling (KEDA): lane b scales 4-8 workers on in-flight requests, lane a stays at 4 as the control;
+# load steps 12 -> 28 -> 12 req/s and the SLO is printed live every 10 s
+uv run python -m bench.autoscale run --auto-lane b --fixed-lane a --arm kv-sticky2 \
+  --ramp 0:12,180:28,480:12 --duration 780 --min 4 --max 8 --target 4
+uv run python -m bench.autoscale score results/bench/autoscale/*.json
+
 # Disruptions: inject an event about 90 s into every lane's run
 uv run python -m bench.epp_failover --lanes a,b,c --arms ring-lf2.0,llmd-default,kv-sticky \
   --scenario worker-rollout --rate 16 --repeats 2     # also: kill-one, restart-all, scale-up, scale-down

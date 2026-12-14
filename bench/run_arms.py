@@ -13,7 +13,7 @@ import subprocess
 import time
 import urllib.request
 
-NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v6"   # v6: + records the worker timings
+NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v7"   # v7: + --ramp load steps, --progress live SLO windows, lane_metrics
 URL = "http://llm-gateway.default.svc.cluster.local/v1/chat/completions"
 ARMS = pathlib.Path(__file__).with_name("arms")
 
