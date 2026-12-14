@@ -197,6 +197,55 @@ The workload rewards cache affinity: the shared prefix is long and the outputs a
 :::
 
 ---
+## Workload, topology and SLOs
+
+|||
+### Fixed for every run
+
+| | |
+|---|---|
+| Model | Emulated vLLM engine, no GPU |
+| Requests | 3,200-token prompt*, 32 out |
+| Workers | 4 × (32 seqs, 4,096 blocks) |
+| Router | 2 EPP replicas behind Envoy |
+| Load | Open-loop Poisson, 20–40 req/s |
+| Rollouts | 1 worker at a time, ==no surge== |
+
+|||
+### SLOs
+
+| | Target |
+|---|---|
+| TTFT | ≤ 2 s per request |
+| TPOT | ≤ 100 ms mean per request |
+| Goodput | ≥ 95% of requests meet both |
+| Errors | < 0.5% (availability ≥ 99.5%) |
+| Capacity | highest rate held at ≥ 95% goodput |
+| Recovery | within 5 pts of pre-event |
+
+::: notes
+This is the brief's "define the workload and topology precisely" in one place. *Mixed-size runs use 400 to 8,000-token prompts. KV blocks hold 16 tokens. There is no model in the usual sense: workers emulate a vLLM engine with fixed step costs, described two slides back. Load is a request rate, not a concurrency level, because the generator is open-loop; the next slide converts rates to requests in flight. The rollout constraint is the brief's: there is no spare capacity, so a worker update is a StatefulSet rolling restart, one pod at a time, and the lane runs on three workers while one restarts with an empty cache. Errors include requests that fail before the first byte and streams that break part-way.
+:::
+
+---
+## Baseline: llm-d precise under sustained load
+
+| req/s | Goodput | Out tok/s (per worker) | tok/s per user | In flight (slots used) | TTFT p50 / p99 | TPOT p50 / p99 | Queue p95 |
+|---|---|---|---|---|---|---|---|
+| 20 | 100% | 625 (156) | 52 | 20 (15%) | 0.06 / 1.04 s | 19 / 66 ms | 0.22 s |
+| 22 | 99.7% | 682 (171) | 40 | 26 (21%) | 0.09 / 1.14 s | 25 / 86 ms | 0.23 s |
+| 24 | 98.3% | 762 (190) | 31 | 36 (28%) | 0.22 / 1.24 s | 33 / 106 ms | 0.24 s |
+| 26 | 61.1% | 822 (205) | 14 | 86 (67%) | 0.59 / 3.13 s | 80 / 188 ms | 1.74 s |
+| 28 | 5.5% | 852 (213) | 7 | 256 (200%) | 4.72 / 11.0 s | 136 / 230 ms | 8.27 s |
+
+- Past 24 req/s: throughput +12%, per-user speed −76%, TTFT p99 ×9: overload costs ==latency, not throughput==
+- The knee comes at 28% of decode slots: ==prefill compute==, not batch size, is the bottleneck · errors 0% throughout
+
+::: notes
+Cluster runs, 120 seconds scored from 30, two to six runs per rate rotated across lanes; bench/baseline.py computes every column from the per-request records. Tokens per second per worker stands in for tokens per second per GPU. Tokens per second per user is one over TPOT, the decode speed one user sees. In flight comes from Little's law, and slots used is that divided by 4 workers times 32 sequences, so above 100% requests are waiting in queues. Two things to read off. First, throughput barely saturates, because outputs are only 32 tokens: the system keeps finishing work, but every request waits longer, which is why goodput, not throughput, is the headline. Second, the knee arrives with three quarters of the decode slots free: long uncached prompts fill the 2,048-token prefill budget of each step, and every decoding request on that pod waits for it. The 240 second runs at 24 requests per second agree: 99.4% goodput, TTFT p99 1.24 seconds.
+:::
+
+---
 ## Parallel lanes
 
 ```mermaid
@@ -406,6 +455,28 @@ section: Step by step
 layout: section
 ---
 # From ring hash to KV-cache affinity
+
+---
+## What I used
+
+|||
+### Tools
+
+- **Claude Code**: code, cluster runs, scoring, write-up; subagents read sources
+- I set direction and criteria, and reviewed every PR
+- Compute: GKE spot CPU nodes only, no GPUs
+
+|||
+### Sources
+
+- **llm-d-router** source: plugins, prefix producer, KV events
+- **vLLM**: prefix caching, block hashes, event format
+- Envoy AI Gateway, Inference Extension docs
+- Papers: Karger '97, Mirrokni '18, Thaler '98, Mitzenmacher '01
+
+::: notes
+The brief asks what we used. The agent wrote most of the code and ran the experiments; my role was choosing directions, setting the pre-registered criteria, and reviewing results, including catching the false win in step 10. Papers: consistent hashing (Karger et al. 1997), consistent hashing with bounded loads (Mirrokni, Thorup, Zadimoghaddam 2018), rendezvous hashing (Thaler and Ravishankar 1998), power of two choices (Mitzenmacher 2001). Each router idea maps to one: the ring and its bounded-load cap, rendezvous hashing for tie-breaks, and power of two choices for the agreement experiment in step 6.
+:::
 
 ---
 kicker: Step 1
@@ -790,6 +861,30 @@ Three to five runs per cell, scored from 90 seconds. The 120 second runs scored 
 :::
 
 ---
+## Sanity checks: quality, reliability, safety
+
+|||
+### Results can be trusted
+
+- No lost requests; steady-state errors 0%
+- Routing can't change outputs: a hit reuses KV only for identical tokens
+- Go = Python router: hash vectors; 100% ring placement match
+- Lanes don't interfere: 95.95% alone and loaded
+- Criteria pre-registered; claims need 240 s runs
+
+|||
+### Safe to operate
+
+- Fails open: no cache info → least-loaded pod
+- Disruptions: errors only when an EPP replica dies (0–1.4%), none for worker events
+- `guard-context.sh` blocks every command aimed at another cluster
+- Memory limits on every pod; 1 CPU per worker
+
+::: notes
+The brief asks for a quality, reliability or safety sanity check. Quality: a router cannot change what the model says, only where it runs; vLLM's chained block hashes mean a cache hit is only possible for identical leading tokens. Reliability: the error rates, the parity checks between our Python reference and the Go plugin, the lane interference check, and pre-registration. Safety: the plugin degrades to plain least-loaded routing when it has no cache information, and every cluster command goes through a guard that refuses any other kube context. The one reliability gap we found is the EPP-restart errors, which miss the 0.5% target and are first on the next-steps list.
+:::
+
+---
 ## What I learned
 
 |||
@@ -900,6 +995,41 @@ Scoring is in bench/disruption.py. Arms rotate across lanes between repeats so n
 
 ::: notes
 We used the simulator to decide what was worth a cluster run, never as the final answer. Where it disagreed with the cluster, the cluster won, and the slides say so.
+:::
+
+---
+## What the agent got wrong, and how it was caught
+
+| Mistake | Caught by | Fix |
+|---|---|---|
+| Offline ring matched the plugin for only 22% of requests | attribution check | llm-d endpoint ids end in `-rank-0`; now 100% |
+| Simulator optimistic by several points | validation against cluster runs | fitted per-step and per-event overheads |
+| New plugin crash-looped on the cluster | EPP logs | Alpha plugins need a flag; registered as Beta |
+| Simulator ranked KV-sticky above llm-d precise | cluster A/B | trust the cluster; simulator screens only |
+| Claimed a cluster win from 120 s runs | 240 s runs scored after warm-up | retracted; long runs before any claim |
+| Labelled EPP restarts as worker restarts | re-reading the driver | relabelled; driver committed |
+
+::: notes
+An agent reports failures in the same confident tone as successes, so checks have to be part of the loop. The attribution check and the simulator validation were both written by the agent, and both caught its own earlier mistakes. The 120 second claim is the one that matters most: it reached a merged PR before the long runs retracted it.
+:::
+
+---
+## Reproduce it: from an empty cluster
+
+```bash
+scripts/guard-context.sh                       # refuse any other cluster
+# 1. platform: README commands, in order; pins in platform/versions.yaml
+#    envoy-gateway → ai-gateway → llm-d-router-crds
+scripts/build-images.sh all                    # 2. EPP, emulator, loadgen
+uv run python -m bench.lanes up --lanes a,b,c  # 3. lanes
+```
+
+- No cluster: `uv run python -m sim.emusim run --policy precise --rate 24 --epp-mode split` (~3 s)
+- Baseline table: `uv run python -m bench.baseline results/bench/<dir>/* --warm 90`
+- Then run the benchmark: next slide
+
+::: notes
+The platform READMEs carry the full install, including the CRD steps and the Envoy Gateway values that enable InferencePool. Everything after the images is one command per lane. The simulator path needs only Python and reproduces the screening numbers on a laptop.
 :::
 
 ---
