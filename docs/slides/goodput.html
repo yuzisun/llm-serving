@@ -561,17 +561,6 @@ The disruption experiments retired the ring, and the long runs showed where v2 h
 :::
 
 ---
-layout: statement
----
-# Shared cache state, not hashing, is what raises goodput
-
-Over the llm-d default, our KV-event router moved the knee from 16 to 24 req/s. Eleven measured steps, dead ends and one retracted claim included
-
-::: notes
-To close: the biggest single improvement came from information, not from a cleverer placement rule. And the last step is a reminder about method: a win that appears in short runs from a cold start has to survive long runs scored after warm-up before it goes in the conclusion. And the way we found it was a disciplined loop: screen in a validated simulator, confirm on parallel lanes, and write down every result, including the ones that failed.
-:::
-
----
 section: Appendix
 layout: section
 ---
