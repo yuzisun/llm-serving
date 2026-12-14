@@ -5,10 +5,10 @@
 A small, reproducible LLM inference serving cluster on GKE: **vLLM** replicas behind a **KServe `LLMInferenceService`**, with a cache-aware, load-bounded router and autoscaling driven by LLM metrics. The aim is to maximize **goodput**, the share of requests that meet their TTFT/TPOT SLOs without errors, and to measure it under sustained traffic, including rollouts and failures.
 
 > **Status:** the emulated cluster, the routers, the benchmark harness and the simulator are built, and the router
-> comparison has a result. The bounded-load ring is retired to a baseline. Our KV-event scorer, KV-sticky
-> ([`epp-plugin/kvsticky/`](epp-plugin/kvsticky/)), ties llm-d's precise prefix cache in steady state on the emulated
-> cluster and warms up faster from empty caches; the recommendation is llm-d precise with speculative indexing on. See [results](https://yuzisun.github.io/llm-serving/) and
-> [`docs/GOODPUT-PLAN.md`](docs/GOODPUT-PLAN.md).
+> comparison has a result. Against the **llm-d default** scorers (the baseline), which collapse when two endpoint-picker
+> replicas split traffic, our KV-event scorer KV-sticky ([`epp-plugin/kvsticky/`](epp-plugin/kvsticky/)) holds goodput
+> up to capacity; v2 adds stability near capacity. The bounded-load ring, the first design, is retired to a reference.
+> See [results](https://yuzisun.github.io/llm-serving/) and [`docs/GOODPUT-PLAN.md`](docs/GOODPUT-PLAN.md).
 
 ## Live pages
 
@@ -27,13 +27,14 @@ Every replica serves identical copies of the model and keeps a KV cache of recen
 ## Approach
 
 - **Routers** (plugins in a custom llm-d endpoint picker, EPP: Gateway → InferencePool → EPP → workers):
-  - **KV-sticky v2**: reads the workers' KV-cache events through llm-d's precise prefix-cache producer, keeps each prompt on the pod that caches it unless that pod is overloaded, counts its own picks between metric scrapes, and adds 16 × KV usage to the load. Ties llm-d precise in steady state; warms up faster from empty caches.
+  - **KV-sticky v2**: reads llm-d's KV-event block index (built from the workers' KV-cache events), keeps each prompt on the pod that caches it unless that pod is overloaded, counts its own picks between metric scrapes, and adds 16 × KV usage to the load.
   - **Bounded-load consistent hashing** (`VirtualNodeRouter`, `BoundedLoadRouter`, Go plugin `bounded-load-ch`): the original design; retired to a baseline after the cluster comparison and disruption tests.
-  - Compared against **llm-d's precise prefix cache** (`llmd-precise`), the stock scorer that reads the same KV events: the recommended choice, with speculative indexing on.
+  - Baseline: the **llm-d default** scorers (`llmd-default`: queue, KV usage and an approximate per-replica prefix index).
 - **Simulator** ([`sim/emusim.py`](sim/emusim.py)): the emulator's own engine on a virtual clock, checked against cluster runs (it agrees on rankings; its capacity estimates run about 10% high); used to screen ideas before they go to the cluster.
 - **Measurement:** open-loop load from an in-cluster Job on parallel lanes, goodput (TTFT ≤ 2 s, TPOT ≤ 100 ms, no error), plus disruption tests: kill, restart, scale, rolling update. Capacity claims need long runs scored after warm-up: 120 s runs from empty caches mix in the warm-up.
 - **Autoscaling:** KEDA v2.21.1 is installed ([`platform/keda/`](platform/keda/)); no ScaledObject on the workers yet.
-- **Planned, not built:** worker autoscaling with KEDA, end-to-end tracing, SLO-gated canary rollouts.
+- **Profiling:** per-request TTFT split into Envoy + EPP (ext_proc), tokenizer, worker queue and prefill, from emulator timings and llm-d's EPP histograms ([`bench/ttft_breakdown.py`](bench/ttft_breakdown.py)).
+- **Planned, not built:** worker autoscaling with KEDA, OpenTelemetry trace waterfalls, SLO-gated canary rollouts.
 
 ## Environment and limits
 
@@ -99,6 +100,8 @@ The `usage` block in each response contains:
 - `usage.emulator`:
   - `served_by`
   - `queue_s`
+  - `recv_s`, `prefill_s` and `server_ttft_s`: the worker's share of TTFT (emulator v7 and later); client TTFT minus
+    `server_ttft_s` is the time spent in Envoy, the EPP and the network
   - `co_prefill_tokens`: prefill work batched alongside this request's decode
 
 Send the same prompt prefix twice and `cached_tokens` should jump on the second call, as long as it lands on the same pod.
@@ -134,7 +137,7 @@ spec:
       restartPolicy: Never
       containers:
       - name: loadgen
-        image: us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v5
+        image: us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v6
         args: [--url, "http://llm-gateway.default.svc.cluster.local/v1/chat/completions",
                --header, "x-bench-lane: a", --rate, "20", --duration, "240"]
         resources: {requests: {cpu: "1", memory: 512Mi}}
@@ -153,29 +156,30 @@ rotate across lanes between repeats, so every router runs on every pod layout. B
 ```bash
 # Router comparison: 3 routers on 3 lanes at once, 240 s runs, 3 repeats
 uv run python -m bench.run_parallel --lanes a,b,c \
-  --arms llmd-precise,llmd-precise-spec,kv-sticky2 --rate 24 --duration 240 --repeats 3 \
+  --arms llmd-default,kv-sticky,kv-sticky2 --rate 24 --duration 240 --repeats 3 \
   --out results/bench/long-uni/r24
 #   mixed prompt sizes: add --loadgen-args "--prompt-mix 400:4,1600:3,3200:2,8000:1"
 #   prefill cost sweep: add --scales 0.5,1,2
 
 # Disruptions: inject an event about 90 s into every lane's run
-uv run python -m bench.epp_failover --lanes a,b,c --arms ring-lf2.0,llmd-precise,kv-sticky \
+uv run python -m bench.epp_failover --lanes a,b,c --arms ring-lf2.0,llmd-default,kv-sticky \
   --scenario worker-rollout --rate 16 --repeats 2     # also: kill-one, restart-all, scale-up, scale-down
 ```
 
 Score the runs. Capacity claims need 240 s runs scored from 90 s; the 120 s defaults include warm-up from empty caches.
 ```bash
 uv run python -m bench.baseline results/bench/long-uni/r24 --warm 90   # goodput, tok/s, TTFT/TPOT p50/p95/p99, queue, occupancy
+uv run python -m bench.ttft_breakdown results/bench/profile/r16 --warm 90 # where TTFT goes: Envoy + EPP, tokenizer, queue, prefill
 uv run python -m bench.disruption results/bench/failover/*.json        # dip, recovery time, errors, late-routed requests
 uv run python -m bench.report                                          # rebuild the results page (docs/index.html)
 ```
 
 Run results stay local (`results/` is gitignored). No cluster? The simulator runs the same engine on a virtual clock:
-`uv run python -m sim.emusim run --policy precise --rate 24 --epp-mode split`.
+`uv run python -m sim.emusim run --policy kvs-lf1e6-l-k16 --rate 24 --epp-mode split`.
 
 ## Docs
 
-- [`docs/GOODPUT-PLAN.md`](docs/GOODPUT-PLAN.md): the goodput plan and its running results: KV-event routing, beating llm-d precise, disruption tests.
+- [`docs/GOODPUT-PLAN.md`](docs/GOODPUT-PLAN.md): the goodput plan and its running results (a dated lab notebook): KV-event routing, KV-sticky v2, disruption tests.
 - [`docs/PLAN.md`](docs/PLAN.md): the original implementation plan, including the KServe data-path diagrams, experiments and SLOs.
 - [`docs/RESULTS.md`](docs/RESULTS.md): early results (`sim1` and the first cluster runs).
 - [`docs/RUNBOOK.md`](docs/RUNBOOK.md): rollouts, rollback and failure procedures for the emulated pool.
@@ -188,7 +192,7 @@ Run results stay local (`results/` is gitignored). No cluster? The simulator run
 | Path | What it holds |
 |---|---|
 | [`router/`](router/) | Python reference routers: ring, bounded load, hot-key copies, balanced |
-| [`sim/`](sim/) | [`emusim.py`](sim/emusim.py) (simulator on the emulator's engine: ring, llm-d default/precise, KV-sticky v1/v2), [`demo.py`](sim/demo.py) (demo runner), [`sim1.py`](sim/sim1.py) (first abstract simulator) |
+| [`sim/`](sim/) | [`emusim.py`](sim/emusim.py) (simulator on the emulator's engine: ring, llm-d default, KV-sticky v1/v2), [`demo.py`](sim/demo.py) (demo runner), [`sim1.py`](sim/sim1.py) (first abstract simulator) |
 | [`epp-plugin/`](epp-plugin/) | Custom EPP (llm-d-router v1.1.0 plus our plugins): [`kvsticky/`](epp-plugin/kvsticky/) (KV-sticky scorer), [`blch/`](epp-plugin/blch/) and [`ring/`](epp-plugin/ring/) (bounded-load ring), [`lifecycle/`](epp-plugin/lifecycle/), [`probe/`](epp-plugin/probe/) |
 | [`emulator/`](emulator/) | vLLM emulator: OpenAI streaming API, `vllm:*` metrics, prefix cache, KV-cache events ([`kvevents.py`](emulator/kvevents.py)) |
 | [`bench/`](bench/) | [`loadgen.py`](bench/loadgen.py), [`run_arms.py`](bench/run_arms.py) and [`run_parallel.py`](bench/run_parallel.py) (cluster runs on lanes), [`disruption.py`](bench/disruption.py), [`analyze.py`](bench/analyze.py), [`report.py`](bench/report.py), router configs in [`arms/`](bench/arms/) |
@@ -204,5 +208,5 @@ Run results stay local (`results/` is gitignored). No cluster? The simulator run
 - Router comparison and results page: [#21](https://github.com/yuzisun/llm-serving/pull/21); goodput plan: [#20](https://github.com/yuzisun/llm-serving/pull/20)
 - Parallel lanes and offline simulator: [#25](https://github.com/yuzisun/llm-serving/pull/25); KV-cache events: [#29](https://github.com/yuzisun/llm-serving/pull/29), [#30](https://github.com/yuzisun/llm-serving/pull/30)
 - Slides: [#32](https://github.com/yuzisun/llm-serving/pull/32), [#33](https://github.com/yuzisun/llm-serving/pull/33); demo: [#34](https://github.com/yuzisun/llm-serving/pull/34)
-- KV-sticky v2 against llm-d precise, and disruption results: [#36](https://github.com/yuzisun/llm-serving/pull/36); cluster check: [#37](https://github.com/yuzisun/llm-serving/pull/37) (its knee result was warm-up, corrected by the long runs)
+- KV-sticky v2 and disruption results: [#36](https://github.com/yuzisun/llm-serving/pull/36); cluster check: [#37](https://github.com/yuzisun/llm-serving/pull/37) (its knee result was warm-up, corrected by the long runs)
 - KEDA install: [#38](https://github.com/yuzisun/llm-serving/pull/38)
