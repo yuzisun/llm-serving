@@ -1,6 +1,6 @@
 # llm-serving
 
-**[Results page](https://yuzisun.github.io/llm-serving/)** · **[Presentation](https://yuzisun.github.io/llm-serving/slides/goodput.html)** · **[Router demo](https://yuzisun.github.io/llm-serving/demo/)**
+**[Results page](https://yuzisun.github.io/llm-serving/)** · **[Presentation](https://yuzisun.github.io/llm-serving/slides/goodput.html)** · **[Router demo](https://yuzisun.github.io/llm-serving/demo/)** · **[Call the endpoint & benchmark](#calling-the-endpoint-and-running-benchmarks)**
 
 A small, reproducible LLM inference serving cluster on GKE: **vLLM** replicas behind a **KServe `LLMInferenceService`**, with a cache-aware, load-bounded router and autoscaling driven by LLM metrics. The aim is to maximize **goodput**, the share of requests that meet their TTFT/TPOT SLOs without errors, and to measure it under sustained traffic, including rollouts and failures.
 
@@ -40,6 +40,127 @@ Every replica serves identical copies of the model and keeps a KV cache of recen
 - Cluster: GKE `llm-serving`, `us-east4`, project `kubeflow-dsun`.
 - **No GPU.** L4 capacity was never obtained, so every worker is a CPU emulator of vLLM with **placeholder timings**. No calibration against real hardware is planned.
 - Results compare routing policies under the emulator's cost model. A ranking counts only if it holds across a range of cost parameters (prefill cost ×0.5–×2) and ring layouts; see `docs/PLAN.md` (Revision 6).
+
+## Calling the endpoint and running benchmarks
+
+### 1. Access
+
+```bash
+scripts/guard-context.sh        # run first: refuses any kube context but gke_kubeflow-dsun_us-east4_llm-serving
+```
+
+The Envoy gateway (`Gateway default/llm-gateway`, Service `llm-gateway`, port 80) is **ClusterIP only**:
+
+| From | URL |
+|---|---|
+| Inside the cluster (load generator Jobs) | `http://llm-gateway.default.svc.cluster.local` |
+| Your laptop | `kubectl port-forward -n default svc/llm-gateway 8080:80`, then `http://localhost:8080` |
+
+### 2. Request headers
+
+| Header | Required | Meaning |
+|---|---|---|
+| `x-bench-lane: a` (or `b`, `c`, `d`) | **yes** | Picks the lane: its HTTPRoute, InferencePool, 2 EPP replicas and 4 workers. Each lane runs the router config last applied to it. Without the header no route matches and Envoy returns 404. |
+| `x-prefix-key: <string>` | no | Routing key for the ring and KV-sticky. If absent, the key is the first 512 bytes of the prompt. |
+
+The response header `x-served-by` names the worker pod that served the request.
+
+### 3. Call the API
+
+The API is OpenAI-compatible: `POST /v1/chat/completions` or `/v1/completions`. Workers accept any `model` value.
+
+```bash
+# Streaming chat. The last data chunk before [DONE] carries usage, including cached tokens.
+curl -sN http://localhost:8080/v1/chat/completions \
+  -H 'content-type: application/json' -H 'x-bench-lane: a' \
+  -d '{"model":"m","stream":true,"max_tokens":16,
+       "messages":[{"role":"user","content":"[document 7] some long shared prefix ...\nQuestion 1: summarise."}]}'
+
+# Non-streaming, showing which pod served it
+curl -s -D - http://localhost:8080/v1/chat/completions \
+  -H 'content-type: application/json' -H 'x-bench-lane: a' \
+  -d '{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}'
+```
+
+The `usage` block in each response contains:
+- `prompt_tokens`
+- `prompt_tokens_details.cached_tokens`: the prefix-cache hit
+- `usage.emulator`:
+  - `served_by`
+  - `queue_s`
+  - `co_prefill_tokens`: prefill work batched alongside this request's decode
+
+Send the same prompt prefix twice and `cached_tokens` should jump on the second call, as long as it lands on the same pod.
+
+### 4. Generate load
+
+Use [`bench/loadgen.py`](bench/loadgen.py), an open-loop Poisson generator.
+- **Prompts:** 300 keys. 25% of traffic is one hot key; the rest follow Zipf(1.1).
+- **Prompt length:** about 3,200 tokens of shared prefix per key, or `--prompt-mix 400:4,1600:3,3200:2,8000:1` for mixed sizes.
+- **Output:** 32 tokens per request.
+- **Results:** printed as one JSON line with every request's status, TTFT, TPOT, serving pod and cached tokens.
+
+A quick run from the laptop through the port-forward. Use it as a smoke test only: the port-forward itself adds latency and caps throughput.
+```bash
+uv run python -m bench.loadgen --url http://localhost:8080/v1/chat/completions \
+  --header 'x-bench-lane: a' --rate 4 --duration 30 > /tmp/smoke.json
+uv run python -c "import json; r=json.load(open('/tmp/smoke.json'))['requests']; ok=[x for x in r if x.get('complete')]; \
+print(len(r), 'requests', len(ok), 'complete; p50 TTFT', sorted(x['ttft'] for x in ok)[len(ok)//2])"
+```
+
+Real measurements run the same generator as an in-cluster Job, so laptop networking stays out of the numbers. Use the
+image tag set as `NS_IMG` in [`bench/run_arms.py`](bench/run_arms.py):
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: batch/v1
+kind: Job
+metadata: {name: loadgen-adhoc}
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 900
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: loadgen
+        image: us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v5
+        args: [--url, "http://llm-gateway.default.svc.cluster.local/v1/chat/completions",
+               --header, "x-bench-lane: a", --rate, "20", --duration, "240"]
+        resources: {requests: {cpu: "1", memory: 512Mi}}
+EOF
+kubectl wait --for=condition=complete job/loadgen-adhoc --timeout=600s
+kubectl logs job/loadgen-adhoc | tail -1 > results/adhoc.json
+```
+
+### 5. Run the benchmark
+
+The harness applies a router config ("arm", [`bench/arms/*.yaml`](bench/arms/)) to each lane and resets the workers'
+caches. It then starts one load Job per lane, all with the same seed, and saves each run to `results/bench/<out>/`. Arms
+rotate across lanes between repeats, so every router runs on every pod layout. Bring up lanes with
+`uv run python -m bench.lanes up --lanes a,b,c`.
+
+```bash
+# Router comparison: 3 routers on 3 lanes at once, 240 s runs, 3 repeats
+uv run python -m bench.run_parallel --lanes a,b,c \
+  --arms llmd-precise,llmd-precise-spec,kv-sticky2 --rate 24 --duration 240 --repeats 3 \
+  --out results/bench/long-uni/r24
+#   mixed prompt sizes: add --loadgen-args "--prompt-mix 400:4,1600:3,3200:2,8000:1"
+#   prefill cost sweep: add --scales 0.5,1,2
+
+# Disruptions: inject an event about 90 s into every lane's run
+uv run python -m bench.epp_failover --lanes a,b,c --arms ring-lf2.0,llmd-precise,kv-sticky \
+  --scenario worker-rollout --rate 16 --repeats 2     # also: kill-one, restart-all, scale-up, scale-down
+```
+
+Score the runs. Capacity claims need 240 s runs scored from 90 s; the 120 s defaults include warm-up from empty caches.
+```bash
+uv run python -m bench.baseline results/bench/long-uni/r24 --warm 90   # goodput, tok/s, TTFT/TPOT p50/p95/p99, queue, occupancy
+uv run python -m bench.disruption results/bench/failover/*.json        # dip, recovery time, errors, late-routed requests
+uv run python -m bench.report                                          # rebuild the results page (docs/index.html)
+```
+
+Run results stay local (`results/` is gitignored). No cluster? The simulator runs the same engine on a virtual clock:
+`uv run python -m sim.emusim run --policy precise --rate 24 --epp-mode split`.
 
 ## Docs
 
