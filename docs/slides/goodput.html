@@ -40,7 +40,7 @@ This talk covers three things. First, the cluster and the path a request takes. 
 - **KV-cache events** are the big win: when traffic splits, the llm-d default drops to 3–8%; event-driven routers hold 97–99%
 - Hash rings lose: layout-dependent, slow to recover from disruptions
 - Our KV-sticky ==ties llm-d precise== in steady state and warms up faster
-- **Recommendation:** llm-d precise prefix cache with speculative indexing
+- The agent loop caught its own false win; long runs now gate every claim
 
 ::: notes
 If you remember one slide, this is it. The rest of the talk shows how each of these conclusions was reached, measured and in one case corrected. The 3 to 8 percent is the default at 24 requests per second with traffic split across its two replicas; the event-driven routers held 98 to 99 percent at the same point.
@@ -399,23 +399,6 @@ The agent was Claude Code working in the repo with cluster access behind a conte
 
 ::: notes
 The simulator runs the same engine code as the emulator pods on a virtual clock, with fitted overheads, so a screen of a dozen variants across hundreds of layouts takes minutes. We validated it against 72 cluster runs before trusting it. Delegating source reading to a subagent kept the main thread on implementation.
-:::
-
----
-## What the agent got wrong, and how it was caught
-
-| Mistake | Caught by | Fix |
-|---|---|---|
-| Offline ring matched the plugin for only 22% of requests | attribution check | llm-d endpoint ids end in `-rank-0`; now 100% |
-| Simulator optimistic by several points | validation against cluster runs | fitted per-step and per-event overheads |
-| New plugin crash-looped on the cluster | EPP logs | Alpha plugins need a flag; registered as Beta |
-| Runs lost when the cluster API or network dropped | run log | retry transient errors; rerun missing cells |
-| Simulator ranked KV-sticky above llm-d precise | cluster A/B | trust the cluster; simulator kept for screening only |
-| Claimed a cluster win from 120 s runs | 240 s runs scored after warm-up | claim retracted; long runs required before any claim |
-| Labelled EPP restarts as worker restarts in the write-up | re-reading the driver for this deck | relabelled; driver committed |
-
-::: notes
-Being explicit about errors matters with an agent: it reports failures in the same confident tone as successes, so checks have to be built into the loop. The attribution check and the simulator validation were both written by the agent, and both caught its own earlier mistakes.
 :::
 
 ---
@@ -784,7 +767,7 @@ kicker: Step 11
 | Equal sizes 26 req/s, from 90 s | 54–89 | — | 32–83 |
 
 - Steady state: ==the routers tie==; KV-sticky only warms up faster
-- **Recommendation:** llm-d precise with speculative indexing; KV-sticky stays documented
+- **Agent's next iteration:** keep the fast warm-up, close the steady-state gap; warm-up matters most after restarts and scale-ups
 
 ::: notes
 Three to five runs per cell, scored from 90 seconds. The 120 second runs scored from 30 seconds, so they mixed the warm-up into the result, and that is where the routers differ: in the first seconds every prompt is uncached and the cluster is far past capacity, so a little duplicated prefill becomes a big queue. Precise without speculative indexing treats repeats of a brand-new prompt as uncached until the pod's KV events arrive, seconds later, and runs the prefill again elsewhere. The simulator's steady-state collapse of precise did not reproduce on the cluster in these runs. One lesson for every capacity number on this page: run long and score after the warm-up.
