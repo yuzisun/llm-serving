@@ -15,7 +15,7 @@ import subprocess
 from .run_arms import ARMS
 
 REG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving"
-EMU_IMAGE = f"{REG}/vllm-emulator:v6"   # v6: + kv_delay_s / kv_drop fault injection
+EMU_IMAGE = f"{REG}/vllm-emulator:v7"   # v7: + per-request worker timings (recv / prefill / server TTFT)
 EPP_IMAGE = f"{REG}/llm-serving-epp:v3"   # v3: kv-sticky-scorer kvWeight + localAccounting
 HEADER = "x-bench-lane"
 
