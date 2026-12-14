@@ -36,7 +36,7 @@ This talk covers three things. First, the cluster and the path a request takes. 
 
 - **Router:** plugins inside the llm-d endpoint picker
 - **Agent workflow:** simulate, confirm on the cluster, write up
-- **Ten steps:** ring hash → bounded load → load-aware → KV events → beating precise
+- **Eleven steps:** ring hash → bounded load → load-aware → KV events → testing precise
 
 ::: notes
 The left column is context; the right column is the story. Each experiment step ends with a decision: keep, drop, or change what we measure.
@@ -557,7 +557,7 @@ After step 8 our router trailed llm-d's precise scorer by about a point. The que
 ---
 kicker: Step 10
 ---
-## Precise's weakness: collapse near capacity
+## Precise's weakness in the simulator
 
 |||
 ### What happens
@@ -603,7 +603,7 @@ Three changes. One: stay on the pod that holds the prompt's cache unless it is f
 ---
 kicker: Step 10
 ---
-## Cluster check: v2 beats precise at the knee
+## Cluster check, 120 s runs: an apparent win
 
 | Cluster goodput (%), 2 runs each | llm-d precise | KV-sticky v2 | KV-sticky v1 |
 |---|---|---|---|
@@ -617,33 +617,57 @@ kicker: Step 10
 - Local accounting is the steadier half; a KV weight of 32 ==lost the mixed knee==
 
 ::: notes
-Knee rows use v2 with KV weight 16, the simulator's choice; the other rows are from the first batch with weight 32. With KV events 2 s late at 22 req/s: precise 98.1 and 91.3, v2 99.3 and 99.2, v1 95.5 and 99.6. Ablation at the mixed knee: local accounting alone scored 97.1 and 96.6, KV weight 16 alone 97.9 and 85.6, and v2 with weight 32 only 86.0 and 76.7. At the mixed-size knee both v2 runs beat precise's best. At the equal-size knee v2 is ahead on average, 91 against 68, and in the worst run, 86 against 41, but one precise run scored 94; across four runs at that point precise ranged from 4.6 to 94 percent and v2 from 86 to 97. These are 120 second runs from empty caches, so longer steady-state runs with three repeats are queued to confirm.
+Knee rows use v2 with KV weight 16, the simulator's choice; the other rows are from the first batch with weight 32. With KV events 2 s late at 22 req/s: precise 98.1 and 91.3, v2 99.3 and 99.2, v1 95.5 and 99.6. Ablation at the mixed knee: local accounting alone scored 97.1 and 96.6, KV weight 16 alone 97.9 and 85.6, and v2 with weight 32 only 86.0 and 76.7. At the mixed-size knee both v2 runs beat precise's best. At the equal-size knee v2 is ahead on average, 91 against 68, and in the worst run, 86 against 41, but one precise run scored 94; across four runs at that point precise ranged from 4.6 to 94 percent and v2 from 86 to 97. These are 120 second runs from empty caches, scored from 30 seconds. The next slide shows what longer runs found.
+:::
+
+---
+kicker: Step 11
+---
+## Long runs: the win was warm-up
+
+| 240 s runs from empty caches, goodput % | llm-d precise | precise + speculative indexing | KV-sticky v2 |
+|---|---|---|---|
+| Mixed sizes 40 req/s, from 90 s | 97.3–99.2 | 98.6 / 99.2 | 97.4–99.7 |
+| Mixed sizes 40 req/s, first 30 s | 26–66 (mean 42) | 50 / 62 | ==60–72== (mean 64) |
+| Equal sizes 24 req/s, from 90 s | 99.1–99.6 | 99.2–99.7 | 98.1–99.2 |
+| Equal sizes 24 req/s, first 30 s | 13–25 | 22–26 | 23–42 |
+| Equal sizes 26 req/s, from 90 s | 54–89 | — | 32–83 |
+
+- In steady state ==the routers tie== where they hold, and all fail past capacity
+- KV-sticky warms up faster; speculative indexing gives precise part of that
+
+> [!IMPORTANT]
+> Recommendation: llm-d precise prefix cache, with speculative indexing on. KV-sticky stays as a documented alternative.
+
+::: notes
+Three to five runs per cell, scored from 90 seconds. The 120 second runs scored from 30 seconds, so they mixed the warm-up into the result, and that is where the routers differ: in the first seconds every prompt is uncached and the cluster is far past capacity, so a little duplicated prefill becomes a big queue. Precise without speculative indexing treats repeats of a brand-new prompt as uncached until the pod's KV events arrive, seconds later, and runs the prefill again elsewhere. The simulator's steady-state collapse of precise did not reproduce on the cluster in these runs. One lesson for every capacity number on this page: run long and score after the warm-up.
 :::
 
 ---
 ## Next
 
-- **Running:** longer steady-state runs (240 s, 3 repeats) at both knees
-- Disruption tests with KV-sticky v2 (restart-all, scale-down, rollout)
+- Re-measure capacity with long runs scored after warm-up (the 120 s numbers include it)
+- Disruption tests with precise + speculative indexing: warm-up matters after restarts and scale-ups
+- Worker autoscaling with KEDA (installed) on its own lane
 - Finer capacity sweep at prefill ×0.5 and ×2 on the cluster
 - Why the cluster knee sits below the simulator's estimate
-- Propose the stay-on-cache and local-accounting ideas upstream to llm-d
+- Report the simulator's precise collapse upstream only if the cluster reproduces it
 
 [Results page](../index.html) · plan and raw findings: `docs/GOODPUT-PLAN.md` {.meta}
 
 ::: notes
-The disruption experiments retired the ring. What is left is confirming v2's lead with steadier runs and checking it through disruptions, then offering the two ideas upstream, since they would fit inside llm-d's own scorer.
+The disruption experiments retired the ring, and the long runs settled the comparison with precise. What is left is measuring capacity properly, checking warm-up through disruptions, and autoscaling.
 :::
 
 ---
 layout: statement
 ---
-# Shared cache state raises goodput; staying on the cache keeps it near capacity
+# Shared cache state, not hashing, is what raises goodput
 
-KV-cache events fixed the split collapse. KV-sticky v2 then beat llm-d precise at the knee, in ten measured steps, dead ends included
+KV-cache events fixed the split collapse; long runs showed our scorer ties llm-d precise. Eleven measured steps, dead ends and one retracted claim included
 
 ::: notes
-To close: the biggest single improvement came from information, not from a cleverer placement rule. The second came from not throwing that information away under load: precise's queue balancing scatters cached prompts exactly when capacity is tight. And the way we found it was a disciplined loop: screen in a validated simulator, confirm on parallel lanes, and write down every result, including the ones that failed.
+To close: the biggest single improvement came from information, not from a cleverer placement rule. And the last step is a reminder about method: a win that appears in short runs from a cold start has to survive long runs scored after warm-up before it goes in the conclusion. And the way we found it was a disciplined loop: screen in a validated simulator, confirm on parallel lanes, and write down every result, including the ones that failed.
 :::
 </script>
 </body>
