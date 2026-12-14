@@ -68,11 +68,6 @@ If you remember one slide, this is it. The rest of the talk shows how each of th
 2. **Balanced load:** no replica swamped
 3. **Stability:** few prompts move when replicas change
 
-### The twist
-
-- The gateway runs **two endpoint pickers** (they choose the pod); each sees only its share
-- A router that remembers its own picks sees half the picture
-
 **Goodput** = share of requests with TTFT ≤ 2 s and TPOT ≤ 100 ms, no error
 
 ::: notes
