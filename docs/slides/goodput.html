@@ -40,7 +40,7 @@ This talk covers three things. First, the cluster and the path a request takes. 
 - **KV-cache events** are the big win: when traffic splits, the llm-d default drops to 3–8%; event-driven routers hold 97–99%
 - Hash rings lose: layout-dependent, slow to recover from disruptions
 - Our KV-sticky ==ties llm-d precise== in steady state and warms up faster
-- **Recommendation:** llm-d precise prefix cache with speculative indexing
+- The agent loop caught its own false win; long runs now gate every claim
 
 ::: notes
 If you remember one slide, this is it. The rest of the talk shows how each of these conclusions was reached, measured and in one case corrected. The 3 to 8 percent is the default at 24 requests per second with traffic split across its two replicas; the event-driven routers held 98 to 99 percent at the same point.
@@ -767,7 +767,7 @@ kicker: Step 11
 | Equal sizes 26 req/s, from 90 s | 54–89 | — | 32–83 |
 
 - Steady state: ==the routers tie==; KV-sticky only warms up faster
-- **Recommendation:** llm-d precise with speculative indexing; KV-sticky stays documented
+- **Agent's next iteration:** keep the fast warm-up, close the steady-state gap; warm-up matters most after restarts and scale-ups
 
 ::: notes
 Three to five runs per cell, scored from 90 seconds. The 120 second runs scored from 30 seconds, so they mixed the warm-up into the result, and that is where the routers differ: in the first seconds every prompt is uncached and the cluster is far past capacity, so a little duplicated prefill becomes a big queue. Precise without speculative indexing treats repeats of a brand-new prompt as uncached until the pod's KV events arrive, seconds later, and runs the prefill again elsewhere. The simulator's steady-state collapse of precise did not reproduce on the cluster in these runs. One lesson for every capacity number on this page: run long and score after the warm-up.
