@@ -2,7 +2,7 @@ apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 # KV-sticky v2 (epp-plugin/kvsticky): KV-sticky with a KV-usage-weighted load (long prompts weigh more) and local
 # accounting of this replica's picks between metric scrapes (no herding of new prompts). Speculative indexing adds
-# this replica's own recent picks to the index until their events arrive. Simulator policy: kvs-lf1e6-l-k32.
+# this replica's own recent picks to the index until their events arrive. Simulator policy: kvs-lf1e6-l-k16.
 plugins:
 - type: token-producer
   parameters:
