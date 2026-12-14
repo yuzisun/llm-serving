@@ -359,7 +359,7 @@ STEPS = [
      "traffic: default 5–8%, llm-d precise 98–99%, KV-sticky 93–98%. KV events fix the collapse; llm-d's own scorer is as good as "
      "or slightly better than ours."),
     ("Disruptions: kill, restart, scale, roll out", "ring retired",
-     "Kill one worker, restart all, scale 4→3 and 4→5, rolling update, on the cluster with 2 runs each. The bounded ring recovers slowest "
+     "Kill one EPP replica, rolling EPP restart, workers 4→3 and 4→5, worker rolling update, on the cluster with 2 runs each. The bounded ring recovers slowest "
      "(about 135–145 s after kill, restart or scale-down) and drops to 70–86% after scale-down. It wins no scenario, so it stays only as a "
      "documented baseline. KV-sticky and llm-d precise are close; each wins one scenario."),
     ("Find llm-d precise's weakness, then fix ours", "simulator win; see step 11",
@@ -574,16 +574,17 @@ def disruption_section(files):
              f"{s['errors_after']} ({100 * s['errors_after'] / max(1, s['n_after']):.2f}%)"]
             for sc in scen for a in arms for s in by[(sc, a)]]
     return card("Disruptions: who recovers fastest",
-                "Cluster, about 70% load, 2 runs per cell. kill-one: delete one worker pod. restart-all: restart every worker. "
-                "scale-down / scale-up: 4→3 and 4→5 workers. worker-rollout: rolling update, one pod at a time. "
+                "Cluster, 2 runs per cell, event at about 95 s of a 240 s run. kill-one: delete one of the two EPP (endpoint picker) "
+                "pods. restart-all: rolling restart of the EPP. These two run at 20 req/s. scale-down / scale-up: workers 4→3 and "
+                "4→5. worker-rollout: rolling restart of the workers, one pod at a time. These three run at 16 req/s. "
                 "“After”: goodput of every request that arrived after the event. “Worst 5 s”: the lowest 5-second window. "
                 "“Recovery”: time until goodput is back within tolerance of the baseline.",
                 legend(arms) + "<figure><p class='pill'>Goodput after the event</p>" + rows3(mk("after")) +
                 "<p class='pill'>Worst 5-second window</p>" + rows3(mk("dip")) +
                 "<figcaption>The ring wins no scenario. After scale-down it falls to 70% and 86%: removing a pod moves its keys "
-                "onto pods that are already full. KV-sticky holds best through restart-all; precise held better in one rollout run. Errors (table) are streams "
-                "cut when a pod is killed mid-response, at most 1.4% of requests after the event; none failed before the first "
-                "byte, and scaling and rollouts had none."
+                "onto pods that are already full. KV-sticky holds best through the EPP restart; precise held better in one worker-rollout run. Errors (table) occur only "
+                "when an EPP replica dies: Envoy fails the requests that EPP was processing, even mid-response (at most 1.4% of "
+                "requests after the event); none failed before the first byte, and the worker events had none."
                 "</figcaption></figure>" +
                 table(["scenario", "router", "baseline", "after", "worst 5 s", "recovery", "errors after the event"], rows))
 

@@ -92,7 +92,10 @@ capacity there is not yet shown to be higher. Below the knee and with KV-event f
 
 **Disruptions** (cluster, 2 runs each, `bench.disruption`): the bounded ring recovers slowest (about 135–145 s after kill,
 restart-all and scale-down) and drops to 70–86% after scale-down; it wins no scenario. KV-sticky and precise are close:
-KV-sticky's worst 5 s in restart-all 85–88% vs 66–68%; precise better in one rollout run.
+KV-sticky's worst 5 s in the EPP rolling restart 85–88% vs 66–68%; precise better in one worker-rollout run. Scenarios
+(`bench/epp_failover.py`): kill-one = delete one of the two EPP pods, restart-all = rolling EPP restart (both at 20 req/s);
+scale-up/scale-down/worker-rollout change the workers (16 req/s). Errors (0–1.4%) occur only in the EPP events: Envoy fails
+the requests the dying EPP was processing, including mid-response, since the EPP also handles the response stream.
 
 ## Results after step 2 (2026-12-12)
 
