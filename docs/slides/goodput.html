@@ -672,6 +672,22 @@ After step 8 our router trailed llm-d's precise scorer by about a point. The que
 ---
 kicker: Step 10
 ---
+## Why the ring loses to KV-cache affinity
+
+| | Ring hash (bounded) | KV-cache affinity |
+|---|---|---|
+| Cache location | **Guessed** from a hash of the prompt's first 512 bytes | **Known** from every pod's KV events |
+| Load | Blind until the cap; the spill goes to the next pod clockwise, ==cold cache== | Least-loaded pod that holds the prompt |
+| Who shares a pod | Pod names decide: mean 86%, worst 37% over 200 layouts | Load decides, at first placement |
+| A pod leaves | Its keys move to the clockwise neighbour, already busy: 78% | Re-placed on idle pods: 97% |
+
+Capacity with 2 EPPs: ==18 vs 25–27 req/s==. The ring's strength, agreement, KV events give too
+
+::: notes
+The ring was built for stability and agreement. It gets both, but it pays for them by never looking at the cluster: it guesses where a prompt is cached from a hash, and it ignores load until a pod is past the cap. Three consequences. First, layout luck: which popular prompts share a pod depends on the pod names, so the unbounded ring averages 86 percent across 200 simulated layouts and drops to 37 in the worst one. Second, when it spills, it spills to the next pod on the ring, which has never seen the prompt, so the request pays a full prefill there and that prefill slows down every request decoding on the same pod. That is the step 2 mechanism. Third, when a pod leaves, its keys all move to the clockwise neighbour, which is already busy. The KV-affinity routers read where blocks really are and how loaded each pod is, so they keep cache hits and steer new prompts to idle pods. And the ring's selling point, two picker replicas agreeing without shared state, is available to them as well, because both replicas build the same index from the same events. Capacity numbers are from the simulator, worst of three seeds; the scale-down numbers are from the cluster.
+:::
+
+---
 ## Precise's weakness in the simulator
 
 |||
