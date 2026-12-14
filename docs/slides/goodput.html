@@ -295,23 +295,6 @@ The agent worked in the repo with cluster access behind a context guard. A typic
 
 
 ---
-## What made iteration fast
-
-::: stats
-- **4×** cluster experiments at once, on isolated copies (lanes)
-- **~75×** faster checks: 2 minutes of traffic simulates in ~1.6 s
-- **200** sets of pod names per router in minutes
-- **±1 pt** simulator vs cluster, ring routers, 72 runs
-:::
-
-- A helper agent read llm-d's source for the event format and plugin APIs in ~2.5 minutes, while the main agent kept working
-- Every simulated router has unit tests; the Python and Go test suites must pass before each merge
-
-::: notes
-The simulator runs the same engine code as the emulator pods on a virtual clock, with fitted overheads, so a screen of a dozen variants across hundreds of layouts takes minutes. We validated it against 72 cluster runs before trusting it. Delegating source reading to a subagent kept the main thread on implementation.
-:::
-
----
 kicker: Step 1
 ---
 ## First comparison: the ring vs the llm-d default
