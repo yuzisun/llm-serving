@@ -11,6 +11,13 @@ kubectl apply -f platform/envoy-gateway/gateway.yaml     # EnvoyProxy (ClusterIP
 Verified: Gateway `Programmed=True`; an HTTPRoute to a test backend returned 200 through the proxy
 (`kubectl port-forward` to the proxy Service). Test backend removed afterwards.
 
+## Public access (2026-12-14)
+`gateway.yaml` sets `envoyService: {type: LoadBalancer}`, so the proxy Service `default/llm-gateway` gets a public
+external IP on a GCP passthrough load balancer. It is **open to anyone**: no source-range allowlist and no
+authentication. Get the IP with
+`kubectl get svc -n default llm-gateway -o jsonpath='{.status.loadBalancer.ingress[0].ip}'`.
+Revert: set `envoyService: {type: ClusterIP}`, re-apply `gateway.yaml`, and use `kubectl port-forward` again.
+
 ## Findings
 - **No InferencePool support in v1.10.1.** The v1.10.1 repo tree has no inference-related files, so this
   gateway cannot yet pass the EPP gate (InferencePool -> ext_proc -> endpoint header). Candidates: Envoy AI

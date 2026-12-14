@@ -1,4 +1,5 @@
-# Envoy Gateway data plane for the serving path. ClusterIP only: reach it with kubectl port-forward.
+# Envoy Gateway data plane for the serving path, on a public external LoadBalancer: anyone can call it (no allowlist,
+# no authentication). Revert to cluster-only access with envoyService: {type: ClusterIP} (then use kubectl port-forward).
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
 metadata: {name: llm-proxy, namespace: envoy-gateway-system}
@@ -6,7 +7,7 @@ spec:
   provider:
     type: Kubernetes
     kubernetes:
-      envoyService: {type: ClusterIP}
+      envoyService: {type: LoadBalancer}
       envoyDeployment: {replicas: 1}
 ---
 apiVersion: gateway.networking.k8s.io/v1
