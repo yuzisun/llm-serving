@@ -24,7 +24,6 @@ This talk covers three things. First, the cluster and the path a request takes. 
 ---
 ## The talk in one slide
 
-|||
 ### Question
 
 - Which **router** keeps the most requests within their latency targets (SLOs)?
@@ -34,16 +33,8 @@ This talk covers three things. First, the cluster and the path a request takes. 
 
 - Emulated vLLM cluster on GKE behind a real gateway; two Go routing plugins, a simulator, a parallel benchmark
 
-|||
-### What we found
-
-- **Sharing cache state** is the big win: when both pickers share traffic, the llm-d default meets the SLO for 3–12% of requests; routers that read the pods' cache events, 97–99%
-- Hash rings lose: results depend on pod names, and they recover slowly from failures
-- At 20 req/s: llm-d default 68% → our hash ring 95% → our KV-sticky ==100%== within SLO
-- The agent caught its own false win; every claim now needs 4-minute runs
-
 ::: notes
-If you remember one slide, this is it. The rest of the talk shows how each of these conclusions was reached, measured and in one case corrected. The 3 to 12 percent is the llm-d default at 24 requests per second with traffic split across its two replicas; the event-driven routers held 97 to 99 percent at the same point. The long-run line is 240 second runs scored from 90 seconds: the llm-d default is the baseline, and each later number is one of our routing steps. At 24 requests per second the same three read 8, 85 and 98 percent.
+The question and what we built. The results come step by step in the rest of the talk, each measured against the llm-d default.
 :::
 
 ---
