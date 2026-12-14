@@ -320,6 +320,25 @@ This is the mechanism behind the weakness we chase in step 10. Normalizing the q
 :::
 
 ---
+## Implementation: the KV-sticky scorer
+
+```go
+for _, pod := range pods {                     // Choose(), simplified
+    load[pod] = p.load(pod)                    // running + waiting (+ v2 terms)
+    if p.match(pod, req) >= minMatch { holders = append(holders, pod) }
+}                                              // match: from llm-d's KV-event index
+if len(holders) > 0 { return least(holders, load, key) }   // stay on the cache
+return least(pods, load, key)                  // new prompt: rendezvous tie-break
+```
+
+- `key`: the `x-prefix-key` header, else the first 512 bytes of the prompt; `Score` gives the choice 1, others 0
+- 264 lines of Go, 8 unit tests; a Python twin in `sim/emusim.py` runs the same rule in the simulator
+
+::: notes
+The plugin implements the framework's scorer interface. It reads two things the framework already provides: the precise prefix-cache producer's per-pod match, which llm-d builds from the KV events, and the scraped metrics. least() picks the minimum load and breaks ties by the highest rendezvous hash of key and pod, so both EPP replicas make the same choice. A mutex guards the v2 pick history. Failing open matters: if there is no match information at all, it falls back to least-loaded.
+:::
+
+---
 ## A router is a config file
 
 ```yaml
@@ -380,23 +399,6 @@ The agent was Claude Code working in the repo with cluster access behind a conte
 
 ::: notes
 The simulator runs the same engine code as the emulator pods on a virtual clock, with fitted overheads, so a screen of a dozen variants across hundreds of layouts takes minutes. We validated it against 72 cluster runs before trusting it. Delegating source reading to a subagent kept the main thread on implementation.
-:::
-
----
-## What the agent got wrong, and how it was caught
-
-| Mistake | Caught by | Fix |
-|---|---|---|
-| Offline ring matched the plugin for only 22% of requests | attribution check | llm-d endpoint ids end in `-rank-0`; now 100% |
-| Simulator optimistic by several points | validation against cluster runs | fitted per-step and per-event overheads |
-| New plugin crash-looped on the cluster | EPP logs | Alpha plugins need a flag; registered as Beta |
-| Runs lost when the cluster API or network dropped | run log | retry transient errors; rerun missing cells |
-| Simulator ranked KV-sticky above llm-d precise | cluster A/B | trust the cluster; simulator kept for screening only |
-| Claimed a cluster win from 120 s runs | 240 s runs scored after warm-up | claim retracted; long runs required before any claim |
-| Labelled EPP restarts as worker restarts in the write-up | re-reading the driver for this deck | relabelled; driver committed |
-
-::: notes
-Being explicit about errors matters with an agent: it reports failures in the same confident tone as successes, so checks have to be built into the loop. The attribution check and the simulator validation were both written by the agent, and both caught its own earlier mistakes.
 :::
 
 ---
