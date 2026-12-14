@@ -19,7 +19,8 @@ ARMS = pathlib.Path(__file__).with_name("arms")
 
 
 TRANSIENT = ("Unable to connect", "connection refused", "i/o timeout", "TLS handshake", "EOF",
-             "context deadline exceeded", "ServiceUnavailable", "the server is currently unable")
+             "context deadline exceeded", "ServiceUnavailable", "the server is currently unable",
+             "no such host", "proxyconnect", "failed to download openapi")
 
 
 def sh(cmd, check=True, retries=10, **kw):

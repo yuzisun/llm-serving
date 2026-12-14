@@ -9,13 +9,13 @@ performance numbers. Because of that, results are checked across a range of the 
 <li><b>KV-cache events are the biggest improvement.</b> When the pods publish which prompt blocks they hold, every endpoint-picker
 replica routes on the same cache state. On the cluster at 24 req/s, with traffic split across the two replicas, the llm-d default
 scores 5–8% goodput and llm-d's precise prefix scorer (which reads those events) 98–99%.</li>
-<li><b>KV-sticky v2 beats llm-d precise near capacity; below it they tie.</b> Precise's weakness: as queues form, its
-queue score moves prompts off the pod that caches them, hits fall and the backlog can stop draining (simulator: 0% goodput on some
-seeds; cluster: one run at 4.6%). KV-sticky v2 stays on the cache holder unless it is overloaded, counts its own picks between metric
-scrapes, and adds 16 × KV usage to the load. Cluster, 2 runs each: at the mixed-size knee (40 req/s) v2 98.1 / 99.8% against
-precise 78.9 / 83.8%; at the equal-size knee (26 req/s) v2 96.4 / 86.1% against 41.4 / 94.4%. v2 also held best with late or lost
-KV events. Recommendation: KV-sticky v2 (<code>bench/arms/kv-sticky2.yaml</code>). Caveats: 120 s runs from empty caches (longer
-runs are under way) and v2 is not yet in the disruption tests.</li>
+<li><b>Our router does not beat llm-d precise in steady state.</b> Long cluster runs (240 s, scored from 90 s) tie at
+40 req/s with mixed prompt sizes (all 97–99%) and all fail at 26 req/s with equal sizes. An earlier claim that KV-sticky v2
+wins at the knee came from 120 s runs scored from 30 s: they include the warm-up from empty caches, and that is where the routers
+differ. In the first 30 s KV-sticky served 60–72% of requests within SLO and llm-d precise 26–66% (mean 42%), because
+precise without speculative indexing runs more duplicate prefill while every prompt is uncached. Turning speculative indexing on
+for precise (a config option) closes part of that gap. The simulator still finds a steady-state collapse for precise near
+capacity; the cluster has not reproduced it. <b>Recommendation: llm-d precise, with speculative indexing on.</b></li>
 <li><b>Disruptions do not rescue the hash ring.</b> Kill, restart, scale and rollout on the cluster: the bounded ring recovers slowest
 (about 135–145 s) and wins no scenario. KV-sticky and precise are close.</li>
 <li><b>Why the default collapses:</b> each replica keeps its own record of past picks, so when traffic splits, popular prompts end up
