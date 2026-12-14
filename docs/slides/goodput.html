@@ -457,6 +457,28 @@ Two runs per cell at 16 to 24, three to five at 26 and 40, all from empty caches
 :::
 
 ---
+kicker: Step 12
+---
+
+## Autoscaling: add workers when the load steps up
+
+| Load 12 → 28 → 12 req/s, KV-sticky v2 | Autoscaled (4–8 workers) | Fixed (4 workers) |
+|---|---|---|
+| Goodput, whole run | ==98.9%== | 68.1% |
+| Goodput at 28 req/s (past 4-worker capacity) | ==98.1%== | 46.1% |
+| 10-second windows below 95% | 2 | 24 |
+| TTFT median / p99 at 28 req/s | 0.04 / 1.96 s | 0.97 / 3.85 s |
+| Workers | 4 → 7 → back to 4 | 4 |
+| Worker time used | +35% | — |
+
+- KEDA adds workers when requests in progress pass 4 per worker; the first new one served ==21 s== after the step
+- One run so far; emulated workers start instantly (a real vLLM pod loads for minutes); target too loose: dipped 7 → 6 mid-step
+
+::: notes
+Two lanes side by side with the same router and load: one scaled by KEDA, one fixed at four workers as the control. The scaling signal is the total number of requests running or waiting across the lane's workers, served by a small in-cluster service and read by KEDA's metrics-api scaler; the autoscaler asks for one worker per four requests in progress, between four and eight. When the load stepped from 12 to 28 requests per second, past the roughly 24 that four workers hold, KEDA asked for eight workers within about 15 seconds and the first new one was serving 21 seconds after the step. Only the first 20 seconds after the step fell below 95% goodput. The fixed lane built a backlog of up to 160 requests and dropped as low as 0.4% in one window, then recovered within 20 seconds once the load fell. The autoscaled lane went back to four workers about two minutes after the load dropped, using 35% more worker time overall. Caveats: one run; emulated workers start instantly, so the lag here is only Kubernetes, KEDA and the autoscaler, not model loading; and four requests per worker is a loose target: once the extra workers absorbed the load, requests in progress fell and the lane briefly dropped from seven workers to six. A target of two to three should be steadier.
+:::
+
+---
 ## Where TTFT goes: the router's cost is milliseconds
 
 | 20 req/s, mean ms | llm-d default | ring | KV-sticky v1 | KV-sticky v2 |
@@ -524,19 +546,33 @@ If asked what I would do differently: start with long runs scored after warm-up 
 :::
 
 ---
-## Next
 
-- Re-measure the remaining 2-minute capacity numbers with 4-minute runs
-- Failure tests with KV-sticky v2: caches start cold after restarts and scale-ups
-- Tokenize inside the picker, not over HTTP (~5 ms); per-request tracing
-- Autoscaling (first run: 98.9% vs 68.1% at a fixed size): tighter target, realistic start-up, repeats
-- Capacity at half and double prompt cost; why the cluster's capacity is below the simulator's
-- Fix the picker-shutdown errors with a longer grace period, then re-run those tests
+## Next: from human direction to a self-improving loop
 
-[Results page](../index.html) · plan and raw findings: `docs/GOODPUT-PLAN.md` {.meta}
+|||
+### Today: the human steers
+
+- I pick each direction, set the criteria, approve runs and merge every change
+- The agent writes the code, runs the experiments and reports back
+
+### First problems for the loop
+
+- v2 at 26 req/s with equal sizes
+- Errors when a picker shuts down
+- Autoscaling target and start-up delay
+- Tokenizing inside the picker
+
+|||
+### Next: the agent improves the router itself
+
+- It proposes router changes from its own results, checks them in the simulator, confirms them on the cluster
+- A change is promoted only if it passes ==fixed gates==: goodput at capacity, failure tests, 4-minute runs
+- Each promoted router becomes the new baseline: ==recursive self-improvement==
+- I set the goal and the guardrails, and review promotions
+
 
 ::: notes
-The disruption experiments retired the ring, and the long runs showed where v2 helps and where it does not. What is left is measuring capacity properly, checking warm-up through disruptions, and autoscaling.
+Today the loop on the earlier slide has a human at every turn: I chose each direction, put experiments on hold, and merged every pull request. The agent already does the work in between: writing the plugin, running the simulator and the cluster, scoring and writing up. The next step is to close the loop. The agent generates its own next hypothesis from its last results, screens it in the simulator, confirms it on parallel cluster copies, and promotes it only if it clears gates fixed in advance: capacity at the SLO, the failure tests, autoscaling behaviour, and long runs scored after warm-up, the check that caught the false win in this project. A promoted router becomes the baseline the next round has to beat, so the system improves its own router round after round. My role moves from directing each step to setting the objective and the guardrails, such as the gates, a budget for cluster time, and which changes need a human review before rollout. The open items from this project are the first queue for that loop: v2's weakness at 26 requests per second with equal sizes, the errors when a picker shuts down, the autoscaling target and start-up delay, and tokenizing inside the picker.
 :::
 
 ---
