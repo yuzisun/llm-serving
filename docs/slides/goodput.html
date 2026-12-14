@@ -13,7 +13,7 @@ layout: title
 ---
 # Routing for goodput
 
-From consistent hashing to KV-cache affinity, one agent-run experiment at a time
+From hashing prompts to tracking each pod's cache, one agent-run experiment at a time
 
 GKE `llm-serving` · Envoy AI Gateway + llm-d-router · December 2026 · github.com/yuzisun/llm-serving {.meta}
 
@@ -27,7 +27,7 @@ This talk covers three things. First, the cluster and the path a request takes. 
 |||
 ### Question
 
-- Which **router** keeps the most requests within their latency SLOs?
+- Which **router** keeps the most requests within their latency targets (SLOs)?
 - Identical model replicas, each with its own prompt cache, behind ==two endpoint-picker replicas==
 
 ### What we built
@@ -37,10 +37,10 @@ This talk covers three things. First, the cluster and the path a request takes. 
 |||
 ### What we found
 
-- **KV-cache events** are the big win: when traffic splits, the llm-d default drops to 3–12%; event-driven routers hold 97–99%
-- Hash rings lose: layout-dependent, slow to recover from disruptions
-- 240 s runs, 20 req/s: llm-d default 68% → our ring 95% → our KV-sticky ==100%==
-- The agent loop caught its own false win; long runs now gate every claim
+- **Sharing cache state** is the big win: when both pickers share traffic, the llm-d default meets the SLO for 3–12% of requests; routers that read the pods' cache events, 97–99%
+- Hash rings lose: results depend on pod names, and they recover slowly from failures
+- At 20 req/s: llm-d default 68% → our hash ring 95% → our KV-sticky ==100%== within SLO
+- The agent caught its own false win; every claim now needs 4-minute runs
 
 ::: notes
 If you remember one slide, this is it. The rest of the talk shows how each of these conclusions was reached, measured and in one case corrected. The 3 to 12 percent is the llm-d default at 24 requests per second with traffic split across its two replicas; the event-driven routers held 97 to 99 percent at the same point. The long-run line is 240 second runs scored from 90 seconds: the llm-d default is the baseline, and each later number is one of our routing steps. At 24 requests per second the same three read 8, 85 and 98 percent.
@@ -52,14 +52,14 @@ If you remember one slide, this is it. The rest of the talk shows how each of th
 |||
 ### Prompt caching makes placement matter
 
-- vLLM keeps the **KV cache** of recent prompt prefixes per replica
-- Same prefix on the same replica: ==skip the prefill==, most of the work
-- Elsewhere: full prefill, which also slows every request decoding there
+- Each vLLM replica keeps the attention state of recent prompts: the **KV cache**
+- Same prompt start on the same replica: ==skip the prefill== (prompt processing), most of the work
+- Elsewhere: full prefill, which also slows every request generating on that replica
 
 ### Two latency SLOs
 
 - **TTFT**, time to first token: queueing + prefill
-- **TPOT**, time per output token: decode speed, hurt by prefills batched alongside
+- **TPOT**, time per output token: generation speed, slowed by prefills running alongside
 
 |||
 ### Three goals that conflict
@@ -70,7 +70,7 @@ If you remember one slide, this is it. The rest of the talk shows how each of th
 
 ### The twist
 
-- The gateway runs **two endpoint pickers**; each sees only its share of requests
+- The gateway runs **two endpoint pickers** (they choose the pod); each sees only its share
 - A router that remembers its own picks sees half the picture
 
 **Goodput** = share of requests with TTFT ≤ 2 s and TPOT ≤ 100 ms, no error
@@ -88,12 +88,12 @@ Prefill, processing the prompt, is the expensive part for long prompts with shor
 | Cluster | GKE `llm-serving`, us-east4, Autopilot (spot `ek-standard-8` CPU nodes) |
 | Gateway | Envoy AI Gateway on Envoy Gateway v1.10, Gateway API + InferencePool |
 | Endpoint picker | llm-d-router v1.1.0 framework, 2 replicas, our plugins compiled in |
-| Workers | vLLM emulator: OpenAI API, `vllm:*` metrics, KV events, prefix cache |
-| Worker engine | 32 seqs, chunked prefill; step = 12 ms + 0.8 ms × decoding + ==0.12 ms × prefill tokens== |
+| Workers | vLLM emulator: same API, metrics, cache and cache events as vLLM |
+| Worker engine | up to 32 requests at once; step = 12 ms + 0.8 ms per generating request + ==0.12 ms per prompt token== |
 | GPUs | ==None==: no usable GPU quota, so workers are emulated with placeholder timings |
 
 > [!WARNING]
-> Emulator cost model, not GPU performance; checked across prefill cost ×0.5 to ×2.
+> Timings come from the emulator, not a GPU; results are checked with prompt processing at half and double cost.
 
 ::: notes
 We never got GPU capacity, so the workers are CPU emulators. From outside they look like vLLM: the OpenAI streaming API, vllm metrics, KV-cache events over ZMQ, and a render endpoint for tokens. Inside, each runs a deterministic engine in real time: continuous batching up to 32 sequences, a prefix cache of 4,096 16-token blocks per pod with LRU eviction, and chunked prefill of at most 2,048 tokens per step. A worked example: a step with 32 decoding sequences takes 12 + 32 × 0.8 ≈ 38 ms, so TPOT is about 38 ms. A step carrying a full 2,048-token prefill chunk takes about 38 + 246 ≈ 284 ms, and every request decoding on that pod waits for it. That is why cache misses hurt TPOT for everyone on the pod. The same engine runs on a virtual clock in our simulator. Everything upstream of the worker is real: the gateway, the endpoint picker, Kubernetes probes and rollouts.
@@ -115,8 +115,8 @@ flowchart LR
   W2 -. "KV-cache events (ZMQ)<br/>blocks stored / removed" .-> EPP
 ```
 
-- **ext_proc**: Envoy's gRPC hook that asks the EPP (×2 replicas) which pod to use
-- Every router is the ==same EPP binary with a different config file==
+- Envoy asks the endpoint picker (2 replicas) which pod to use, over its ext_proc hook
+- Every router is the ==same picker binary with a different config file==
 
 ::: notes
 The gateway asks the endpoint picker over ext_proc which pod should serve each request, then streams the response from that pod. The picker scrapes queue depth and KV usage from every pod, and in the final setup it also subscribes to each pod's KV-cache events. Note the two replicas: whether traffic goes to one or both turns out to decide the llm-d default's result.
@@ -131,12 +131,12 @@ The gateway asks the endpoint picker over ext_proc which pod should serve each r
 
 | | |
 |---|---|
-| Requests | 300 prompt keys: ==25% one hot key==, rest Zipf(1.1) |
-| Prompts | 3,200-token prefix (mixed: 400–8,000), 32 out |
-| Workers | 4 × (32 seqs, 4,096 blocks) |
-| Router | 2 EPP replicas behind Envoy |
-| Load | Open-loop Poisson, 8–40 req/s |
-| Rollouts | 1 worker at a time, ==no surge== |
+| Prompts | 300 distinct: ==one gets 25% of traffic==, the rest a long tail |
+| Size | 3,200-token shared start (mixed: 400–8,000), 32 out |
+| Workers | 4, each up to 32 requests at once |
+| Router | 2 picker replicas behind Envoy |
+| Load | 8–40 req/s; arrivals never slow down |
+| Rollouts | 1 worker at a time, ==no spare capacity== |
 
 |||
 ### SLOs
@@ -148,7 +148,7 @@ The gateway asks the endpoint picker over ext_proc which pod should serve each r
 | Goodput | ≥ 95% of requests meet both, no error |
 | Errors | < 0.5% (availability ≥ 99.5%) |
 | Capacity | highest rate held at ≥ 95% goodput |
-| Runs | ==240 s, scored from 90 s==; criteria pre-registered |
+| Runs | ==4 min, first 90 s not scored==; criteria fixed in advance |
 
 ::: notes
 This is the brief's "define the workload and topology precisely" in one place. The workload rewards cache affinity: the shared prefix is long and the outputs are short, so prefill dominates. Open-loop matters: a closed-loop client slows down when the server does and hides overload. Every router gets the same seed, and caches are reset before each run. The rollout constraint is the brief's: there is no spare capacity, so a worker update is a StatefulSet rolling restart, one pod at a time. Errors include requests that fail before the first byte and streams that break part-way. Early runs were 120 seconds scored from 30; step 11 shows why final claims use 240 second runs. Criteria are in bench/PREREGISTERED.md.
@@ -158,7 +158,7 @@ This is the brief's "define the workload and topology precisely" in one place. T
 ---
 ## Baseline: llm-d default under sustained load
 
-| req/s | Goodput | Out tok/s (per worker) | tok/s per user | In flight (slots used) | TTFT p50 / p99 | TPOT p50 / p99 | Queue p95 |
+| req/s | Goodput | Output tok/s (per worker) | tok/s per user | In progress (% of 128 slots) | TTFT median / p99 | TPOT median / p99 | Queue wait p95 |
 |---|---|---|---|---|---|---|---|
 | 8 | 100% | 253 (63) | 67 | 6 (5%) | 0.04 / 0.87 s | 15 / 50 ms | 0.15 s |
 | 16 | 98.7% | 523 (131) | 49 | 18 (14%) | 0.07 / 1.14 s | 21 / 108 ms | 0.20 s |
@@ -166,7 +166,7 @@ This is the brief's "define the workload and topology precisely" in one place. T
 | 24 | 7.5% | 771 (193) | 7 | 183 (143%) | 2.85 / 8.25 s | 141 / 241 ms | 5.98 s |
 
 - From 16 to 24 req/s: throughput +47%, per-user speed −85%, TTFT p99 ×7: overload costs ==latency, not throughput==
-- The knee comes at 14–50% of decode slots: ==prefill compute==, not batch size, is the bottleneck · errors 0% throughout
+- Goodput falls with most request slots still free: ==prompt processing==, not batch size, is the bottleneck · 0% errors
 - Same rates with our KV-sticky: 100 / 100 / 100 / 98% goodput (later slides show each step)
 
 ::: notes
@@ -179,9 +179,9 @@ Cluster runs of 240 seconds from empty caches, scored from 90 seconds, two runs 
 |||
 ### score = 2·queue + 2·KV + 3·prefix
 
-- **queue:** waiting requests, min-max normalized across pods; least-busy = 1, busiest = 0
-- **KV:** 1 − KV-cache usage
-- **prefix:** fraction of the prompt's blocks ==this replica remembers sending== to the pod (64-token blocks, LRU)
+- **queue:** waiting requests, rescaled so the least busy pod scores 1 and the busiest 0
+- **KV:** free KV-cache memory, 1 − usage
+- **prefix:** share of the prompt ==this picker replica remembers sending== to that pod
 - Highest total wins; ties broken at random
 
 |||
@@ -193,7 +193,7 @@ Cluster runs of 240 seconds from empty caches, scored from 90 seconds, two runs 
 | KV usage | 0.9 | 0.3 |
 | score | 2·0 + 2·0.1 + 3·1 = **3.2** | 2·1 + 2·0.7 + 0 = ==3.4== |
 
-One more waiting request and fuller KV move the prompt off its cache: **min-max** makes any queue gap worth the full 2 points
+One more waiting request and fuller memory move the prompt off its cache: the rescaling makes ==any== queue gap worth the full 2 points
 
 ::: notes
 These are the stock llm-d scorers, configured in bench/arms/llmd-default.yaml. Two weaknesses. First, the prefix score is a guess: each EPP replica records where it routed each prompt's blocks, so with two replicas splitting traffic each one sees half the history, they disagree, and the same prompt lands on different pods: that is the split collapse in step 1. Second, normalizing the queue across pods means the pod with the most waiting requests always gets 0 and the least gets 1, whether the gap is one request or twenty. A popular prompt's holder is usually a little busier and holds more KV, so under load queue plus KV, worth up to 4 points, can outvote the prefix match, worth 3. The request then runs a full prefill elsewhere, which adds load, which widens queues.  Ties at a cold start, when no pod holds anything and queues are equal, are broken at random by the max-score picker.
@@ -203,18 +203,18 @@ These are the stock llm-d scorers, configured in bench/arms/llmd-default.yaml. T
 ## Router 1: consistent-hash ring with bounded load
 
 |||
-- Key = first 512 bytes of the prompt
-- Pods placed on a ring, 100 virtual nodes each
+- Key = hash of the prompt's first 512 bytes
+- Each pod gets 100 points on a hash ring
 - Key → first pod clockwise: ==same prompt, same pod, same cache==
-- **Bounded load:** cap = ⌈ lf × (in-flight + 1) / N ⌉; at the cap, walk clockwise
-- No shared state: both EPP replicas agree on every key
+- **Bounded load:** a full pod (over a cap) passes the request on clockwise
+- No shared state: both pickers compute the same answer
 
 |||
-**Example:** 4 pods, 8 requests in flight, lf = 1.25
+**Example:** 4 pods, 8 requests in progress, load factor 1.25
 
-- cap = ⌈1.25 × 9 / 4⌉ = **3**
+- cap = ⌈1.25 × (8 + 1) / 4⌉ = **3** per pod
 - Key hashes to pod B, which has 3: full
-- Next clockwise is pod C, which has 1: ==route to C== (a spill)
+- Next clockwise is pod C, which has 1: ==route to C==
 - B's cache for this prompt is not used this time
 
 ::: notes
@@ -225,11 +225,11 @@ This was the starting design: consistent hashing gives affinity without coordina
 ## Router 2: KV-sticky on shared cache state
 
 |||
-1. Workers publish **KV-cache events**: which 16-token blocks each pod stored or evicted
-2. Every EPP replica builds the ==same index== (llm-d's KV-event block index)
-3. **Holders:** pods caching ≥ half the request's prefix blocks
-4. Pick the **least-loaded holder**, load = running + waiting
-5. No holder: the least-loaded pod; ties by rendezvous hash of (key, pod)
+1. Workers publish **KV-cache events**: which prompt blocks (16 tokens) each pod cached or dropped
+2. Both picker replicas build the ==same map== of block → pods (llm-d's KV-event index)
+3. **Holders:** pods that cache at least half of this prompt
+4. Pick the **least busy holder** (busy = requests running + waiting)
+5. No holder: the least busy pod; ties broken by a hash both replicas agree on
 
 |||
 ### Compared with the llm-d default
@@ -237,7 +237,7 @@ This was the starting design: consistent hashing gives affinity without coordina
 - Default: each replica ==guesses== the cache from where *it* sent prompts
 - KV-sticky: every replica ==reads== the same index from KV events
 - Default **sums** queue, KV-usage and prefix scores (2/2/3); KV-sticky decides in **two stages**: holder first, then load
-- A load cap for spilling exists but is set very high: the simulator did best with none
+- An overload cap exists but is set very high: the simulator did best without one
 - No hash ring anywhere; hashing only breaks ties
 
 ::: notes
@@ -253,10 +253,10 @@ prompt ──tokenizer──▶ [t0 … t15] [t16 … t31] [t32 … t47] … [pa
 h1 = H(seed, t0…t15)     h2 = H(h1, t16…t31)     h3 = H(h2, t32…t47)  …
 ```
 
-- vLLM caches KV in **16-token blocks**; each hash ==chains in its parent==, so hᵢ names the whole prefix up to block i
-- Each worker publishes **BlockStored / BlockRemoved** over ZMQ, with sequence numbers
-- Every EPP replica subscribes to every pod: ==same index== (block hash → pods) on both replicas
-- Lookup: hash the request's blocks, count each pod's **leading** matches: A 190 of 200, B 40
+- vLLM caches in **16-token blocks**; each block's hash ==includes the previous one's==, so hᵢ identifies the prompt up to block i
+- Each worker publishes **BlockStored / BlockRemoved** events (ZMQ messages)
+- Both picker replicas subscribe to every pod, so they build the ==same map== (block → pods)
+- Lookup: hash the new prompt's blocks, count how many **from the start** each pod has: A 190 of 200, B 40
 
 ::: notes
 This is what replaces the ring's 512-byte key. vLLM's prefix cache works per block: the prompt is tokenized, cut into 16-token blocks, and each full block's KV is stored under a hash of its tokens plus its parent block's hash. Because of the chaining, if a pod has block 3 it also has everything before it, and two requests can only share block i if their first 16 times i tokens are identical. Each worker binds a ZMQ PUB socket and publishes a batch of events as its engine stores or evicts blocks; a message is three frames: topic, sequence number, msgpack batch. Every EPP replica discovers the pods from the InferencePool and subscribes to all of them, so both build the same index, which is the agreement the ring got from hashing, but with real cache contents, including evictions. The EPP recomputes block keys from the token ids in the event, so our emulator's toy tokenizer works. Counting stops at a pod's first missing block. A block is only visible after its event arrives, about a millisecond on our cluster; speculative indexing covers the gap by counting this replica's own pick as a holder for 2 seconds.
@@ -273,11 +273,11 @@ for _, pod := range pods {                     // Choose(), simplified
     if p.match(pod, req) >= minMatch { holders = append(holders, pod) }
 }                                              // match: from llm-d's KV-event index
 if len(holders) > 0 { return least(holders, load, key) }   // stay on the cache
-return least(pods, load, key)                  // new prompt: rendezvous tie-break
+return least(pods, load, key)                  // new prompt: hash tie-break
 ```
 
-- 264 lines of Go, 8 unit tests; a Python twin in `sim/emusim.py` runs the same rule in the simulator
-- A router is a **config file**: stock token producer + KV-event source + `kv-sticky-scorer` + picker; ==same image, same pods== for every arm
+- 264 lines of Go, 8 unit tests; a Python copy in `sim/emusim.py` runs the same rule in the simulator
+- A router is a **config file**: llm-d's tokenizer and cache-event plugins + our `kv-sticky-scorer`; ==same image, same pods== for every router
 
 ::: notes
 The plugin implements the framework's scorer interface: it gives the chosen pod 1 and every other pod 0. It reads two things the framework already provides: the per-pod match from llm-d's KV-event index producer, and the scraped metrics. least() picks the minimum load and breaks ties by the highest rendezvous hash of key and pod, so both EPP replicas make the same choice. The key is the x-prefix-key header, else the first 512 bytes of the prompt. Failing open matters: with no match information it falls back to least-loaded. The benchmark switches routers by replacing the EPP ConfigMap and restarting the EPP; bench/arms holds one file per router, and llmd-default.yaml, the baseline, uses queue 2 + KV 2 + prefix 3. The ring arm uses our bounded-load-ch filter instead.
@@ -290,8 +290,8 @@ The plugin implements the framework's scorer interface: it gives the chosen pod 
 
 ```mermaid
 flowchart LR
-  H["Hypothesis<br/>from the last result"] --> S["Simulator screen<br/>~1.6 s per 120 s run"]
-  S -->|"promising"| C["Cluster A/B<br/>3–4 lanes in parallel"]
+  H["Hypothesis<br/>from the last result"] --> S["Simulator check<br/>2 min of traffic in ~1.6 s"]
+  S -->|"promising"| C["Cluster comparison<br/>3–4 copies in parallel"]
   S -->|"no gain"| W["Write up<br/>and drop"]
   C --> W
   W --> H
@@ -312,14 +312,14 @@ The agent worked in the repo with cluster access behind a context guard. A typic
 ## What made iteration fast
 
 ::: stats
-- **4×** cluster throughput from parallel lanes
-- **~75×** faster screening: a 120 s run simulates in ~1.6 s
-- **200** pod layouts per policy in minutes
-- **±1 pt** simulator vs cluster for ring arms, over 72 runs
+- **4×** cluster experiments at once, on isolated copies (lanes)
+- **~75×** faster checks: 2 minutes of traffic simulates in ~1.6 s
+- **200** sets of pod names per router in minutes
+- **±1 pt** simulator vs cluster, ring routers, 72 runs
 :::
 
-- A subagent mapped llm-d's KV-event wire format and plugin APIs from source in ~2.5 minutes, while the main agent kept working
-- Every simulator policy has unit tests; 93 Python tests and the Go suite gate each PR
+- A helper agent read llm-d's source for the event format and plugin APIs in ~2.5 minutes, while the main agent kept working
+- Every simulated router has unit tests; the Python and Go test suites must pass before each merge
 
 ::: notes
 The simulator runs the same engine code as the emulator pods on a virtual clock, with fitted overheads, so a screen of a dozen variants across hundreds of layouts takes minutes. We validated it against 72 cluster runs before trusting it. Delegating source reading to a subagent kept the main thread on implementation.
@@ -330,18 +330,18 @@ kicker: Step 1
 ---
 ## First comparison: the ring vs the llm-d default
 
-::: chart type=bar title="Goodput at 20 req/s, prefill ×1, one pod layout (%)" view=chart
+::: chart type=bar title="Goodput at 20 req/s, one set of pod names (%)" view=chart
 ```csv
 Router,Goodput
 Random,3
-llm-d default (one EPP replica),99.5
-llm-d default (traffic split),47.7
-Ring hash (worst lane),90.8
-Ring hash (best lane),98.7
+llm-d default (one picker gets all traffic),99.5
+llm-d default (both pickers share traffic),47.7
+Hash ring (worst pod names),90.8
+Hash ring (best pod names),98.7
 ```
 :::
 
-The default wins ==only when one EPP replica handles the traffic==
+The default wins ==only when one picker replica handles all the traffic==
 
 ::: notes
 Random placement collapses to 3%, so affinity is most of the game. The first comparison: the llm-d default scorers beat our ring when Envoy sent all traffic to one EPP replica, and collapsed when it split traffic across both. The ring did not care about the split. That bimodal behaviour shaped everything after.
@@ -352,7 +352,7 @@ layout: statement
 ---
 # The router needs shared cache state, not a better hash
 
-Both EPP replicas must see where prompts are actually cached
+Both picker replicas must see where prompts are actually cached
 
 ::: notes
 This was the turning point. Hash placement agrees but ignores load and cache; per-replica tables are load-aware but disagree. The way out is to give every replica the same view of the caches, which is what vLLM's KV-cache events provide.
@@ -364,13 +364,13 @@ kicker: Steps 7–8
 
 ## KV-cache events: simulator, then cluster
 
-| Cluster goodput, mean of 4 runs (one per lane) | 22 req/s | 24 req/s | 26 req/s |
+| Cluster goodput, mean of 4 runs | 22 req/s | 24 req/s | 26 req/s |
 |---|---|---|---|
-| llm-d default (traffic split across 2 EPPs) | 58.8% | 3.0% | 5.1% |
+| llm-d default (both pickers share traffic) | 58.8% | 3.0% | 5.1% |
 | KV-sticky (ours, KV events) | ==99.5%== | ==97.1%== | 54.7% |
 
-- **Simulator first:** split-traffic capacity at ≥ 95% goodput rises from 18 to ==27 req/s==
-- **Cluster:** KV-sticky holds ≥ 95% in every run up to 24 req/s; the default collapses once traffic splits
+- **Simulator first:** capacity (highest load at ≥ 95% goodput) rises from 18 to ==27 req/s==
+- **Cluster:** KV-sticky holds ≥ 95% in every run up to 24 req/s; the default collapses when both pickers share traffic
 
 ::: notes
 In the simulator, pods publish their cached blocks every 50 ms and both replicas read the same view; capacity at 95% goodput with traffic split went from 18 requests per second for both the default and the best ring to 27 for KV-sticky. For the cluster the emulator gained a ZMQ publisher and a render endpoint, and the EPP uses llm-d's stock token producer, KV-event source and block index, with our scorer on top. Thirty-six cluster runs, each router on every lane. The default's split collapse is very consistent: at 22 req/s it scores 95–98% with one replica and 20–22% when traffic splits. At 24 requests per second goodput goes from 3% to 97%.
@@ -382,17 +382,17 @@ kicker: Step 9
 ---
 ## Disruptions: dips, recovery and errors
 
-| Scenario | Worst 5 s (ring / KV-sticky) | Recovery (ring / KV-sticky) | Errors after the event |
+| Event (one at a time) | Lowest 5 s goodput (ring / KV-sticky) | Recovery (ring / KV-sticky) | Errors after |
 |---|---|---|---|
-| Kill one EPP replica | 54–75 / ==82–87%== | 134–144 / 39 s | ring 0%, KV-sticky 0.1–0.2% |
-| EPP rolling restart | 57 / ==85–88%== | 133–134 / 41–96 s | ring 1.1–1.3%, KV-sticky 0.7% |
-| Workers 4→3 | ==15–59== / 75–87% | ~140 s both | 0% |
-| Workers 4→5 | 97–100 / 100% | 0 s | 0% |
-| Worker rolling update | 0–17 / 0–12% | 29–53 / 31–35 s | 0% |
+| Delete a picker | 54–75 / ==82–87%== | 134–144 / 39 s | ring 0%, KV-sticky 0.1–0.2% |
+| Restart pickers | 57 / ==85–88%== | 133–134 / 41–96 s | ring 1.1–1.3%, KV-sticky 0.7% |
+| Remove a worker | ==15–59== / 75–87% | ~140 s both | 0% |
+| Add a worker | 97–100 / 100% | 0 s | 0% |
+| Update workers | 0–17 / 0–12% | 29–53 / 31–35 s | 0% |
 
-- The ring ==wins no scenario== and recovers slowest: retired to a baseline
-- Errors only when an **EPP replica dies**: its ext_proc streams are cut mid-response
-- **Fix:** longer EPP grace period + preStop delay, so it ==drains its streams before exiting==
+- The ring ==wins no event== and recovers slowest: kept only as a comparison
+- Errors only when a **picker replica stops**: requests it was handling are cut off mid-response
+- **Fix:** a longer shutdown grace period for the picker, so it ==finishes those requests before exiting==
 
 ::: notes
 Two runs per cell. EPP events ran at 20 requests per second, worker events at 16; capacity with four workers is about 24. The errors appear only when an endpoint-picker replica goes away. Envoy keeps an ext_proc stream to the EPP for the whole request, including the response, because the EPP watches the response to release load at end of stream; when that EPP dies, Envoy fails the requests it was processing, even mid-stream. The fix for planned events, a delete or a rolling restart, is the same one the workers already use: on SIGTERM the pod should leave the Service first and then keep serving the streams it holds. That means a preStop delay of a few seconds, so Envoy stops opening new streams to it, and a termination grace period longer than the longest request, instead of the current 30 seconds. Workers show zero errors for exactly this reason: they drain gracefully on SIGTERM. A crash cannot be drained; for that case the remaining options are to stop processing response bodies in the EPP, or to let Envoy fail open on the response path. This fix has not been measured yet. The llm-d default was not in these runs: it already collapses on split traffic in steady state. KV-sticky v2 was not either; warm-up speed matters most in exactly these scenarios, so it is worth repeating.
@@ -404,11 +404,11 @@ Two runs per cell. EPP events ran at 20 requests per second, worker events at 16
 | | Ring hash (bounded) | KV-cache affinity |
 |---|---|---|
 | Cache location | **Guessed** from a hash of the prompt's first 512 bytes | **Known** from every pod's KV events |
-| Load | Blind until the cap; the spill goes to the next pod clockwise, ==cold cache== | Least-loaded pod that holds the prompt |
-| Who shares a pod | Pod names decide: mean 86%, worst 37% over 200 layouts | Load decides, at first placement |
-| A pod leaves | Its keys move to the clockwise neighbour, already busy: 78% | Re-placed on idle pods: 97% |
+| Load | Ignored until a pod is full; overflow goes to the next pod, ==without the cache== | Least busy pod that holds the prompt |
+| Who shares a pod | Pod names decide: 86% goodput on average, 37% worst, over 200 name sets | Load decides, at first placement |
+| A pod leaves | Its prompts all move to one neighbour, already busy: 78% | Re-placed on idle pods: 97% |
 
-Capacity with 2 EPPs: ==18 vs 26–27 req/s==. The ring's strength, agreement, KV events give too
+Capacity with 2 pickers: ==18 vs 26–27 req/s==. The ring's one strength, pickers agreeing, cache events give too
 
 ::: notes
 The ring was built for stability and agreement. It gets both, but it pays for them by never looking at the cluster: it guesses where a prompt is cached from a hash, and it ignores load until a pod is past the cap. Three consequences. First, layout luck: which popular prompts share a pod depends on the pod names, so the unbounded ring averages 86 percent across 200 simulated layouts and drops to 37 in the worst one. Second, when it spills, it spills to the next pod on the ring, which has never seen the prompt, so the request pays a full prefill there and that prefill slows down every request decoding on the same pod. That is the step 2 mechanism. Third, when a pod leaves, its keys all move to the clockwise neighbour, which is already busy. The KV-affinity routers read where blocks really are and how loaded each pod is, so they keep cache hits and steer new prompts to idle pods. And the ring's selling point, two picker replicas agreeing without shared state, is available to them as well, because both replicas build the same index from the same events. Capacity numbers are from the simulator, worst of three seeds; the scale-down numbers are from the cluster.
@@ -420,14 +420,14 @@ kicker: Step 10
 
 ## KV-sticky v2: three changes
 
-| Change | Why v1 swung 18–82% at 26 req/s | How |
+| Change | Why (v1 ranged 18–82% at 26 req/s) | How |
 |---|---|---|
-| **Stay on the cache** | Overload should not scatter cache hits | Holder unless far over average load (as v1) |
-| **Local accounting** | A burst of new prompts all sees the same 50 ms-old scrape and piles onto one pod | Each EPP replica adds its own picks since the pod's last scrape to its load |
-| **KV-weighted load** | A pod busy with long prompts looks free by request count | load = running + waiting + ==16 × KV usage== |
+| **Stay on the cache** | Busy pods should not lose their cache hits | Keep the holder unless far busier than average (as v1) |
+| **Count own recent picks** | A burst of new prompts all sees the same 50 ms-old load reading and piles onto one pod | Each picker adds the requests it sent since the last reading |
+| **Count memory use** | A pod busy with long prompts looks free by request count | busy = running + waiting + ==16 × KV-cache usage== |
 
-- Simulator knee, hot prompt long: worst seed ==0% → 94%==; KV weight 16 of 8–64
-- 120 s cluster runs: v2 ahead at both knees; long runs narrowed it
+- Simulator at capacity, most popular prompt long: worst run ==0% → 94%==; weight 16 was best of 8–64
+- 2-minute cluster runs: v2 ahead at capacity; 4-minute runs narrowed it
 
 ::: notes
 Local accounting is a small piece of state: per pod, a list of the times this replica picked it, dropped once a newer metrics scrape has arrived, since the scrape then includes those requests. The KV weight converts KV usage, a 0 to 1 fraction, into equivalent queued requests; one 8,000-token prompt pins about 12 percent of a pod's KV blocks, so at weight 16 it counts like two extra requests. On the cluster, weight 32 was too strong and lost the mixed knee; in the ablation, local accounting alone was the steadier addition. The 120 second runs, scored from 30 seconds: v2 98.1 and 99.8% at the mixed knee against v1's 88.8 and 98.4, and 96.4 and 86.1 at the equal-size knee against 75.7 and 19.7.
@@ -437,19 +437,19 @@ Local accounting is a small piece of state: per pod, a list of the times this re
 ---
 kicker: Step 11
 ---
-## Long runs: every step holds; v2 ≈ v1
+## 4-minute runs: every step holds; v2 ≈ v1
 
-| 240 s runs, goodput % from 90 s | llm-d default | ring (bounded load) | KV-sticky v1 | KV-sticky v2 |
+| Goodput %, 4-min runs, after warm-up | llm-d default | ring (bounded load) | KV-sticky v1 | KV-sticky v2 |
 |---|---|---|---|---|
 | Equal sizes 16 req/s | 98.7 | 99.4 | 100 | 100 |
 | Equal sizes 20 req/s | 46–89 (mean 68) | 94–96 | ==100== | ==99.9== |
 | Equal sizes 24 req/s | 3–12 (mean 8) | 80–89 | ==97–99== | ==98–99== |
-| Equal sizes 24 req/s, first 30 s | 0–21 | 41–53 | 29–36 | 26–33 |
+| Equal sizes 24 req/s, first 30 s (cold) | 0–21 | 41–53 | 29–36 | 26–33 |
 | Equal sizes 26 req/s | — | — | 59–90 (mean 74) | 32–83 (mean 55) |
 | Mixed sizes 40 req/s | — | — | 95–99 (mean 97) | 97–100 (mean 99) |
 
-- Steady state: default → ring → KV-sticky each ==raise the knee==; v2 is slightly ahead with mixed sizes, behind at 26 req/s equal
-- Earlier 120 s runs showed v2 ahead at capacity; in 240 s steady-state runs that gap mostly disappears
+- After warm-up: default → ring → KV-sticky each ==raise capacity==; v2 slightly ahead with mixed sizes, behind at 26 req/s
+- Earlier 2-minute runs showed v2 ahead at capacity; with warm-up excluded, that gap mostly disappears
 - **Agent's next iteration:** a v2 change that helps at 26 req/s with equal sizes
 
 ::: notes
@@ -459,18 +459,18 @@ Two runs per cell at 16 to 24, three to five at 26 and 40, all from empty caches
 ---
 ## Where TTFT goes: the router's cost is milliseconds
 
-| 20 req/s, mean ms (240 s runs, from 90 s) | llm-d default | ring | KV-sticky v1 | KV-sticky v2 |
+| 20 req/s, mean ms | llm-d default | ring | KV-sticky v1 | KV-sticky v2 |
 |---|---|---|---|---|
 | **TTFT** (client) | 680 | 355 | ==252== | 273 |
-| Outside the worker: Envoy + EPP + network | 11 | 11 | 17 | 18 |
-| … of which EPP processing | 0.7 | 0.5 | 5.6 | 5.7 |
-| … of which tokenizer call (`/render`) | — | — | 4.6 | 4.7 |
+| Gateway, picker and network | 11 | 11 | 17 | 18 |
+| … of which choosing the pod | 0.7 | 0.5 | 5.6 | 5.7 |
+| … of which tokenizing the prompt | — | — | 4.6 | 4.7 |
 | Worker: read and parse request | 1.3 | 1.3 | 1.2 | 1.3 |
-| Worker: queue | 195 | 66 | 49 | 52 |
-| Worker: prefill to first token | 469 | 273 | 182 | 199 |
+| Worker: waiting in queue | 195 | 66 | 49 | 52 |
+| Worker: processing the prompt | 469 | 273 | 182 | 199 |
 
-- KV-sticky pays ==~6 ms== more in the EPP (tokenizing over HTTP) and saves ~430 ms of queue and prefill
-- KV events reach the EPP's index in ~1 ms · TTFT growth with load is ==all queue and prefill==
+- KV-sticky spends ==~6 ms== more choosing a pod (it tokenizes the prompt) and saves ~430 ms of waiting and processing
+- Cache events reach the picker in ~1 ms · as load grows, only ==waiting and prompt processing== grow
 
 ::: notes
 How this is measured: the emulator now stamps each response with its own timings from the moment it reads the request line: receive and parse, queue, prefill to first token, and its own time to first byte. Client TTFT minus the worker's own TTFT is everything outside the worker: Envoy, the ext_proc round trip to the EPP, and network. The EPP side comes from llm-d's Prometheus histograms, scraped before and after each run: request processing time, per-plugin time, the token producer's render call, and KV-event lag. bench/ttft_breakdown.py joins them. The only part the router adds that is worth optimizing is the tokenizer: the token producer sends each prompt to a worker's render endpoint over HTTP, about 4.7 milliseconds. An in-process tokenizer would remove most of it, but it is 1 to 2% of TTFT here. Health checks and orchestration show up in the disruption tests rather than here: during a rolling update, the EPP keeps routing to a terminating pod for 7 to 10 seconds, and 14 to 33 requests per run land late, none failed.
@@ -482,17 +482,17 @@ How this is measured: the emulator now stamps each response with its own timings
 |||
 ### Results can be trusted
 
-- No lost requests; steady-state errors 0%
-- Routing can't change outputs: a hit reuses KV only for identical tokens
-- Go = Python router: hash vectors; 100% ring placement match
-- Lanes don't interfere: 95.95% alone and loaded
-- Criteria pre-registered; claims need 240 s runs
+- No lost requests; 0% errors in normal runs
+- Routing can't change answers: a cache hit only reuses work for identical tokens
+- Go plugin matches the Python reference: 100% same placements
+- Parallel copies don't interfere: same goodput alone or together
+- Criteria fixed in advance; claims need 4-minute runs
 
 |||
 ### Safe to operate
 
-- Fails open: no cache info → least-loaded pod
-- Disruptions: errors only when an EPP replica dies (0–1.4%), none for worker events
+- Safe fallback: no cache info → least busy pod
+- Errors only when a picker replica stops (0–1.4%), none for worker changes
 - `guard-context.sh` blocks every command aimed at another cluster
 - Memory limits on every pod; 1 CPU per worker
 
@@ -507,15 +507,15 @@ The brief asks for a quality, reliability or safety sanity check. Quality: a rou
 ### About routing
 
 - **Information beats cleverness:** shared cache state fixed what hashing could not
-- **Agreement matters** with several pickers
-- Blended scores can **outvote the cache** under load
-- Disruption errors came from the **EPP path**, not routing
+- **Pickers must agree** on where prompts live
+- Adding up scores can **outvote the cache** under load
+- Failure errors came from **picker shutdowns**, not routing
 
 |||
 ### About method
 
-- Pick the metric first: capacity at the SLO, not one rate
-- **Steady state ≠ warm-up:** short cold-start runs produced a false win
+- Pick the metric first: highest load that meets the SLO, not one rate
+- **Warm-up ≠ steady state:** short runs from empty caches produced a false win
 - A simulator screens; ==the cluster decides==
 - With an agent, build the checks into the loop and keep negative results
 
@@ -526,12 +526,12 @@ If asked what I would do differently: start with long runs scored after warm-up 
 ---
 ## Next
 
-- Re-measure the remaining 120 s capacity numbers with long runs
-- Disruption tests with KV-sticky v2: warm-up matters after restarts and scale-ups
-- Tokenize inside the EPP, not over HTTP (~5 ms); OpenTelemetry traces
-- Worker autoscaling with KEDA (installed) on its own lane
-- Capacity at prefill ×0.5 and ×2; why the cluster knee sits below the simulator's
-- Fix the EPP-restart errors: longer EPP grace period + preStop delay, then re-run the EPP disruptions
+- Re-measure the remaining 2-minute capacity numbers with 4-minute runs
+- Failure tests with KV-sticky v2: caches start cold after restarts and scale-ups
+- Tokenize inside the picker, not over HTTP (~5 ms); per-request tracing
+- Autoscaling (first run: 98.9% vs 68.1% at a fixed size): tighter target, realistic start-up, repeats
+- Capacity at half and double prompt cost; why the cluster's capacity is below the simulator's
+- Fix the picker-shutdown errors with a longer grace period, then re-run those tests
 
 [Results page](../index.html) · plan and raw findings: `docs/GOODPUT-PLAN.md` {.meta}
 
@@ -546,17 +546,17 @@ layout: section
 # Appendix: details for questions
 
 ---
-## Why the default collapses on split traffic
+## Why the default collapses when both pickers share traffic
 
-| Lane (20 req/s) | EPP replicas used | Goodput | Hit rate | Pods per top-10 prompt |
+| Lane (20 req/s) | Picker replicas used | Goodput | Cache hit rate | Pods caching each top-10 prompt |
 |---|---|---|---|---|
-| a | ==split== | 47.7% | 61.8% | 3.9 |
+| a | ==both== | 47.7% | 61.8% | 3.9 |
 | b | one | 99.0% | 78.6% | 1.2 |
 | c | one | 100.0% | 79.2% | 1.1 |
 | d | one | 99.5% | 78.6% | 1.3 |
 
 - The default's prefix index is **built from each replica's own past picks**
-- Split traffic: each replica sees half the requests, so popular prompts end up cached on ==nearly every pod== → more misses, more prefill
+- Shared traffic: each replica sees half the requests, so popular prompts end up cached on ==nearly every pod== → more misses, more prefill
 
 ::: notes
 Same router, same workload, four lanes: the only difference is whether Envoy happened to send all requests to one EPP replica or spread them, which depends on how its long-lived gRPC connections landed after the EPP restarted. KV-cache events remove the problem because the index comes from the pods, not from the picker's own history.
@@ -565,14 +565,14 @@ Same router, same workload, four lanes: the only difference is whether Envoy hap
 ---
 ## How the disruption tests run
 
-- Driver `bench/epp_failover.py`: one router per lane, all lanes loaded, ==same event on every lane== at ~95 s of 240 s
-- Events: delete one EPP pod; rolling EPP restart; workers 4→5, 4→3; worker rolling restart
+- Driver `bench/epp_failover.py`: one router per lane, all loaded, ==same event on every lane== ~95 s into a 4-minute run
+- Events: delete one picker pod; restart pickers one at a time; workers 4→5, 4→3; update workers one at a time
 - A watcher records pod readiness once a second; the load generator records every request
 
 | Metric | Definition |
 |---|---|
 | After | goodput of requests arriving after the event |
-| Worst 5 s | lowest goodput over 5-second windows after the event |
+| Lowest 5 s | lowest goodput over 5-second windows after the event |
 | Recovery | time until every window is within 5 points of the pre-event baseline |
 | Late-routed | requests sent to a pod while it was unready or terminating |
 
@@ -587,16 +587,16 @@ Scoring is in bench/disruption.py. Arms rotate across lanes between repeats so n
 ### Models
 
 - The emulator's own engine (batching, prefix cache, chunked prefill) on a virtual clock
-- Each router's decision rule, two EPP replicas, metric scrapes every 50 ms, KV-event delay
-- A 120 s run in ~1.6 s; 200 pod layouts in minutes
+- Each router's decision rule, two picker replicas, load readings every 50 ms, cache-event delay
+- 2 minutes of traffic in ~1.6 s; 200 sets of pod names in minutes
 
 |||
 ### Validated
 
-- Re-simulated 72 cluster runs: ring arms within ==±1 point==
-- Optimistic for the llm-d default with split traffic
+- Re-simulated 72 cluster runs: ring routers within ==±1 point==
+- Optimistic for the llm-d default when pickers share traffic
 - Its capacity estimates run about 10% high
-- It predicted larger v2 gains near capacity than the 240 s cluster runs showed
+- It predicted larger v2 gains near capacity than the 4-minute cluster runs showed
 
 ::: notes
 We used the simulator to decide what was worth a cluster run, never as the final answer. Where it disagreed with the cluster, the cluster won, and the slides say so.
