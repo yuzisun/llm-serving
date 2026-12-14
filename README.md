@@ -49,18 +49,29 @@ Every replica serves identical copies of the model and keeps a KV cache of recen
 scripts/guard-context.sh        # run first: refuses any kube context but gke_kubeflow-dsun_us-east4_llm-serving
 ```
 
-The Envoy gateway (`Gateway default/llm-gateway`, Service `llm-gateway`, port 80) is **ClusterIP only**:
+The Envoy gateway (`Gateway default/llm-gateway`, Service `llm-gateway`, port 80) is on a **public external
+LoadBalancer**. Anyone can call it: there is no allowlist and no authentication. Some corporate proxies block plain
+HTTP to a bare IP; if yours does, call it from another network or from inside the cluster.
 
 | From | URL |
 |---|---|
+| Anywhere | `http://<external IP>` (currently `34.85.209.27`); get the IP with `kubectl get svc -n default llm-gateway -o jsonpath='{.status.loadBalancer.ingress[0].ip}'` |
 | Inside the cluster (load generator Jobs) | `http://llm-gateway.default.svc.cluster.local` |
-| Your laptop | `kubectl port-forward -n default svc/llm-gateway 8080:80`, then `http://localhost:8080` |
+
+```bash
+export GW=http://$(kubectl get svc -n default llm-gateway -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+```
+
+The examples below use `$GW`. The external IP is ephemeral: it changes if the Service is recreated. To go back to
+cluster-only access, set `envoyService: {type: ClusterIP}` in
+[`platform/envoy-gateway/gateway.yaml`](platform/envoy-gateway/gateway.yaml) and use
+`kubectl port-forward -n default svc/llm-gateway 8080:80`.
 
 ### 2. Request headers
 
 | Header | Required | Meaning |
 |---|---|---|
-| `x-bench-lane: a` (or `b`, `c`, `d`) | **yes** | Picks the lane: its HTTPRoute, InferencePool, 2 EPP replicas and 4 workers. Each lane runs the router config last applied to it. Without the header no route matches and Envoy returns 404. |
+| `x-bench-lane: a` (or `b`, `c`) | recommended | Picks a benchmark lane: its HTTPRoute, InferencePool, 2 EPP replicas and 4 workers (lanes a–c are up; `bench.lanes up` adds more). Each lane runs the router config last applied to it. Without the header, the catch-all `emu-route` sends the request to the original single pool ([`deploy/gate/`](deploy/gate/): `vllm-emulator` ×4, `epp` ×2). |
 | `x-prefix-key: <string>` | no | Routing key for the ring and KV-sticky. If absent, the key is the first 512 bytes of the prompt. |
 
 The response header `x-served-by` names the worker pod that served the request.
@@ -71,13 +82,13 @@ The API is OpenAI-compatible: `POST /v1/chat/completions` or `/v1/completions`. 
 
 ```bash
 # Streaming chat. The last data chunk before [DONE] carries usage, including cached tokens.
-curl -sN http://localhost:8080/v1/chat/completions \
+curl -sN $GW/v1/chat/completions \
   -H 'content-type: application/json' -H 'x-bench-lane: a' \
   -d '{"model":"m","stream":true,"max_tokens":16,
        "messages":[{"role":"user","content":"[document 7] some long shared prefix ...\nQuestion 1: summarise."}]}'
 
 # Non-streaming, showing which pod served it
-curl -s -D - http://localhost:8080/v1/chat/completions \
+curl -s -D - $GW/v1/chat/completions \
   -H 'content-type: application/json' -H 'x-bench-lane: a' \
   -d '{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}'
 ```
@@ -100,9 +111,9 @@ Use [`bench/loadgen.py`](bench/loadgen.py), an open-loop Poisson generator.
 - **Output:** 32 tokens per request.
 - **Results:** printed as one JSON line with every request's status, TTFT, TPOT, serving pod and cached tokens.
 
-A quick run from the laptop through the port-forward. Use it as a smoke test only: the port-forward itself adds latency and caps throughput.
+A quick run from your laptop. Use it as a smoke test only: the path from the laptop adds latency, and the laptop caps throughput.
 ```bash
-uv run python -m bench.loadgen --url http://localhost:8080/v1/chat/completions \
+uv run python -m bench.loadgen --url $GW/v1/chat/completions \
   --header 'x-bench-lane: a' --rate 4 --duration 30 > /tmp/smoke.json
 uv run python -c "import json; r=json.load(open('/tmp/smoke.json'))['requests']; ok=[x for x in r if x.get('complete')]; \
 print(len(r), 'requests', len(ok), 'complete; p50 TTFT', sorted(x['ttft'] for x in ok)[len(ok)//2])"
