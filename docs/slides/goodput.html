@@ -294,6 +294,61 @@ The final router reads the same event-driven index as llm-d's own precise prefix
 :::
 
 ---
+## Block hashes: naming what a pod has cached
+
+```text
+prompt ──tokenizer──▶ [t0 … t15] [t16 … t31] [t32 … t47] … [partial: not cached]
+h1 = H(seed, t0…t15)     h2 = H(h1, t16…t31)     h3 = H(h2, t32…t47)  …
+```
+
+- vLLM caches KV in **16-token blocks**, filed under these hashes; a hit reuses whole blocks
+- Each hash ==chains in its parent==, so hᵢ names the entire prefix up to block i
+- Same hᵢ means same first 16·i tokens: every match is a **prefix** match
+- Two prompts sharing 3,000 tokens share ~187 block hashes, whatever their first 512 bytes
+
+::: notes
+This is what replaces the ring's 512-byte key. vLLM's prefix cache works per block: the prompt is tokenized, cut into 16-token blocks, and each full block's KV is stored under a hash of its tokens plus its parent block's hash. The chaining is the key idea: block 3's hash depends on blocks 1 and 2, so if a pod has block 3 it also has everything before it, and two requests can only share block i if their first 16 times i tokens are identical. The last partial block is never cached. So the cache is named precisely, at any prefix length, with no length to tune. What the router needs next is to know which pod holds which hashes; that is the job of KV events.
+:::
+
+---
+## KV events: every replica sees every pod's cache
+
+```mermaid
+flowchart LR
+  W["worker pods ×4<br/>each a ZMQ PUB socket :5557<br/>topic kv@pod@model"] -->|"BlockStored / BlockRemoved"| S1["EPP replica 1<br/>SUB → index: block hash → pods"]
+  W -->|"same events"| S2["EPP replica 2<br/>SUB → same index"]
+```
+
+- Events: **BlockStored** (hashes, parent, token ids), **BlockRemoved** (eviction), **AllBlocksCleared**
+- Message = 3 frames: topic, sequence number (gaps show drops), msgpack batch
+- The EPP recomputes block keys from the token ids, so they match how it hashes requests
+
+::: notes
+Each worker binds a ZMQ PUB socket, port 5557 by vLLM convention, and publishes a batch of events as its engine stores or evicts blocks; our emulator does it once per engine step. Every EPP replica discovers the pods from the InferencePool and subscribes to all of them, so both replicas build the same index, which is exactly the agreement the ring got from hashing, but now with real cache contents, including evictions. The EPP does not trust the worker's hash values: it recomputes its own keys from the token ids in the event, which is why our emulator could use its own toy hashes and tokenizer. The cost is lag: a block is only visible after its event arrives, typically within tens of milliseconds, and speculative indexing covers the gap by counting this replica's own pick as a holder for 2 seconds.
+:::
+
+---
+## One request, end to end
+
+|||
+### Lookup in the EPP
+
+1. Tokenize the prompt; hash its full blocks: h1 … h200
+2. For each pod, count the ==leading== hashes it holds
+3. Pod A: 190 of 200 (all but the new question) · pod B: 40 · pod C: 0
+
+|||
+### KV-sticky decides
+
+- **Holders**: pods with ≥ 50% → only A
+- A below the load cap → route to A; prefill only the uncached tail
+- A over the cap → least-loaded pod; that pod's own BlockStored events make it a holder next time
+
+::: notes
+Stock llm-d does the first column: the token producer tokenizes with the model's tokenizer, and the precise prefix-cache producer hashes the blocks and attaches each pod's match to it. Counting stops at a pod's first missing block, because of the chaining. Our scorer does the second column: it reads the match, keeps pods holding at least half the blocks, and picks the least loaded of them. Precise would instead add 3 times the match fraction to its queue and KV scores. When KV-sticky spills, the new pod pays one full prefill and then publishes BlockStored for those blocks, so the next request for that prompt sees two holders and can balance between them: hot prompts spread across pods by themselves.
+:::
+
+---
 ## How llm-d precise scores a pod
 
 |||
