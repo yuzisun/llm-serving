@@ -5,10 +5,10 @@ The demo page runs this module in the browser (Pyodide) with the same engine, wo
 
 Events (each at time `t` in seconds):
   worker-restart  pod `pod` restarts under the same name: requests on it fail, its prefix cache is empty
-                  (llm-d precise and KV-sticky see the cache go, because they read KV events; the default's own index
+                  (KV-sticky v1 and v2 see the cache go, because they read KV events; the default's own index
                   still believes the pod holds the blocks; the ring keeps sending the same keys there)
   epp-restart     EPP replica 0 is replaced: its in-memory routing state is lost (the default's prefix index,
-                  KV-sticky's recent picks, the ring's load counters); shared state from KV events survives
+                  KV-sticky's recent picks and local accounting, the ring's load counters); shared state from KV events survives
   burst           extra Poisson traffic at `rate` req/s from `t` to `until`
 
     uv run python -m sim.demo --arms ring-lf2.0,llmd-default --events '[{"kind":"worker-restart","t":60,"pod":0}]'
@@ -23,8 +23,8 @@ from emulator.model import Engine, tokenize
 from .emusim import KVSticky, LlmdDefault, Ring, Sim, base_params
 
 ARMS = {"ring-plain": "ring-plain", "ring-lf2.0": "ring-lf2.0", "llmd-default": "llmd-default",
-        "llmd-precise": "precise", "kv-sticky": "kvs-lf1e6", "random": "random"}
-KV_ARMS = {"llmd-precise", "kv-sticky"}
+        "kv-sticky": "kvs-lf1e6", "kv-sticky2": "kvs-lf1e6-l-k16", "random": "random"}
+KV_ARMS = {"kv-sticky", "kv-sticky2"}
 
 
 def policy_name(arm, kv_delay):
@@ -40,6 +40,7 @@ def lose_state(policy, epp, pods):
         policy.index[epp] = {p: set() for p in pods}
     elif isinstance(policy, KVSticky):
         policy.pending[epp] = {}
+        policy.recent[epp] = []
     elif isinstance(policy, Ring):
         old = policy.r[epp]
         new = type(old).__new__(type(old))
@@ -163,7 +164,7 @@ def run_json(config_json):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arms", default="ring-lf2.0,llmd-default,llmd-precise,kv-sticky")
+    ap.add_argument("--arms", default="llmd-default,ring-lf2.0,kv-sticky,kv-sticky2")
     ap.add_argument("--rate", type=float, default=20)
     ap.add_argument("--duration", type=float, default=120)
     ap.add_argument("--epp", type=int, default=2)
