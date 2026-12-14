@@ -320,25 +320,6 @@ This is the mechanism behind the weakness we chase in step 10. Normalizing the q
 :::
 
 ---
-## Implementation: the KV-sticky scorer
-
-```go
-for _, pod := range pods {                     // Choose(), simplified
-    load[pod] = p.load(pod)                    // running + waiting (+ v2 terms)
-    if p.match(pod, req) >= minMatch { holders = append(holders, pod) }
-}                                              // match: from llm-d's KV-event index
-if len(holders) > 0 { return least(holders, load, key) }   // stay on the cache
-return least(pods, load, key)                  // new prompt: rendezvous tie-break
-```
-
-- `key`: the `x-prefix-key` header, else the first 512 bytes of the prompt; `Score` gives the choice 1, others 0
-- 264 lines of Go, 8 unit tests; a Python twin in `sim/emusim.py` runs the same rule in the simulator
-
-::: notes
-The plugin implements the framework's scorer interface. It reads two things the framework already provides: the precise prefix-cache producer's per-pod match, which llm-d builds from the KV events, and the scraped metrics. least() picks the minimum load and breaks ties by the highest rendezvous hash of key and pod, so both EPP replicas make the same choice. A mutex guards the v2 pick history. Failing open matters: if there is no match information at all, it falls back to least-loaded.
-:::
-
----
 ## A router is a config file
 
 ```yaml
