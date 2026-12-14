@@ -67,7 +67,7 @@ def record_usage(rec, line):
     rec["prompt_tokens"] = u.get("prompt_tokens")
     rec["cached_tokens"] = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
     emu = u.get("emulator") or {}
-    for k in ("served_by", "co_prefill_tokens", "queue_s"):
+    for k in ("served_by", "co_prefill_tokens", "queue_s", "recv_s", "prefill_s", "server_ttft_s"):
         if k in emu:
             rec.setdefault(k, emu[k])
 

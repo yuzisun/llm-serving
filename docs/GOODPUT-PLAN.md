@@ -1,5 +1,9 @@
 # Plan: beat the llm-d default scorers on goodput
 
+> **Framing change (2026-12-14):** the deck, results page and README now use the **llm-d default** scorers as the
+> baseline and show the step-by-step gains of our router (ring → bounded load → KV-sticky v1 → v2). The llm-d precise
+> scorer comparison below (2026-12-13) is kept here as the dated record, but is no longer part of the presentation.
+
 Status (2026-12-13): KV-sticky ties llm-d precise in steady state on the cluster and warms up faster; recommendation:
 llm-d precise with speculative indexing (section "Long runs"). The ring is retired after the disruption tests. Earlier: steps 1 and 2 done; steps 4.1, 4.2 and 4.3 screened in the simulator (section "Step 4 screen"). KV-event
 placement screened and run on the cluster: llm-d's precise prefix scorer beats the default (section "KV-event placement"). Written 2026-12-12 from the router comparison runs,

@@ -125,6 +125,7 @@ class Server:
             line = await reader.readline()
             if not line:
                 return
+            t0 = self.now()                   # request line received: start of the worker's share of TTFT
             method, path, _ = line.decode().split(" ", 2)
             headers = {}
             while (h := await reader.readline()) not in (b"\r\n", b"\n", b""):
@@ -166,7 +167,7 @@ class Server:
                 if not self.ready:
                     await self.reply(writer, 503, '{"error":"starting"}', "application/json")
                 else:
-                    await self.completion(reader, writer, path, json.loads(body or b"{}"))
+                    await self.completion(reader, writer, path, json.loads(body or b"{}"), t0)
             else:
                 await self.reply(writer, 404, "not found\n")
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -200,7 +201,7 @@ class Server:
                 f"x-served-by: {self.served_by}\r\nConnection: close\r\n\r\n".encode() + data)
         await w.drain()
 
-    async def completion(self, reader, writer, path, req):
+    async def completion(self, reader, writer, path, req, t0=None):
         chat = path.endswith("chat/completions")
         text = prompt_text(req, chat)
         max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 16)
@@ -211,6 +212,8 @@ class Server:
         sid = "cmpl-" + uuid.uuid4().hex[:12]
         q = self.streams[sid] = asyncio.Queue()
         seq = self.engine.add(sid, tokens, max_tokens, self.now())
+        seq.t_recv = self.now() if t0 is None else t0
+        seq.t_first_write = None
         self.wake.set()
         gone = asyncio.create_task(reader.read(1))   # EOF => client disconnected
         stream = bool(req.get("stream"))
@@ -229,6 +232,8 @@ class Server:
                 n = ev.token_index
                 if stream:
                     await self.chunk(writer, self.sse(sid, chat, " tok", ev.done))
+                    if seq.t_first_write is None:
+                        seq.t_first_write = self.now()
             if stream:   # usage chunk (OpenAI include_usage shape) carries the cache and stall attribution
                 obj = {"id": sid, "object": "chat.completion.chunk" if chat else "text_completion", "model": MODEL,
                        "choices": [], "usage": self.usage(seq, n)}
@@ -264,7 +269,20 @@ class Server:
         return {"prompt_tokens": pt, "completion_tokens": n, "total_tokens": pt + n,
                 "prompt_tokens_details": {"cached_tokens": seq.cached_tokens},
                 "emulator": {"served_by": self.served_by, "co_prefill_tokens": seq.co_prefill_tokens,
-                             "queue_s": round(seq.scheduled - seq.arrived, 4)}}
+                             "queue_s": round(seq.scheduled - seq.arrived, 4), **self.timings(seq)}}
+
+    @staticmethod
+    def timings(seq):
+        """The worker's share of TTFT: request line -> engine (read body, parse, tokenize), engine queue, prefill
+        (scheduled -> first token), and first-token write. server_ttft_s is the sum, measured directly."""
+        t = {}
+        if getattr(seq, "t_recv", None) is not None:
+            t["recv_s"] = round(seq.arrived - seq.t_recv, 5)
+        if seq.scheduled is not None and seq.first_token is not None:
+            t["prefill_s"] = round(seq.first_token - seq.scheduled, 5)
+        if getattr(seq, "t_first_write", None) is not None and getattr(seq, "t_recv", None) is not None:
+            t["server_ttft_s"] = round(seq.t_first_write - seq.t_recv, 5)
+        return t
 
     def full(self, sid, chat, n, seq):
         c = {"index": 0, "finish_reason": "length"}

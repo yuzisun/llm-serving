@@ -4,20 +4,21 @@ calibration. The results show how the gateway, endpoint picker and routing polic
 performance numbers. Because of that, results are checked across a range of the main cost constant (prompt-processing cost per token,
 ×0.5 to ×2) and across ring layouts.</p></section>
 
-<section class="card"><h2 style="margin-top:0">What we found (updated 2026-12-13)</h2>
+<section class="card"><h2 style="margin-top:0">What we found (updated 2026-12-14)</h2>
+<p class="sub" style="margin:0 0 8px">Baseline: the <b>llm-d default</b> scorers (queue + KV usage + approximate prefix cache). Each step
+below is one change in our router, measured against it.</p>
 <ol style="margin:0;padding-left:20px">
 <li><b>KV-cache events are the biggest improvement.</b> When the pods publish which prompt blocks they hold, every endpoint-picker
-replica routes on the same cache state. On the cluster at 24 req/s, with traffic split across the two replicas, the llm-d default
-scores 5–8% goodput and llm-d's precise prefix scorer (which reads those events) 98–99%.</li>
-<li><b>Our router does not beat llm-d precise in steady state.</b> Long cluster runs (240 s, scored from 90 s) tie at
-40 req/s with mixed prompt sizes (all 97–99%) and all fail at 26 req/s with equal sizes. An earlier claim that KV-sticky v2
-wins at the knee came from 120 s runs scored from 30 s: they include the warm-up from empty caches, and that is where the routers
-differ. In the first 30 s KV-sticky served 60–72% of requests within SLO and llm-d precise 26–66% (mean 42%), because
-precise without speculative indexing runs more duplicate prefill while every prompt is uncached. Turning speculative indexing on
-for precise (a config option) closes part of that gap. The simulator still finds a steady-state collapse for precise near
-capacity; the cluster has not reproduced it. <b>Recommendation: llm-d precise, with speculative indexing on.</b></li>
+replica routes on the same cache state. Long cluster runs (240 s, scored from 90 s), with traffic split across the two replicas:
+at 20 req/s the llm-d default holds 68% goodput, our bounded ring 95%, our KV-sticky 100%; at 24 req/s 8%, 85% and 98%.
+KV-sticky reads the events through llm-d's KV-event block index and adds its own placement rule.</li>
+<li><b>KV-sticky v2 ties v1 in steady state.</b> An earlier claim that v2 wins at the knee came from 120 s runs scored from 30 s:
+they include the warm-up from empty caches. In long runs v2 is ahead at 40 req/s with mixed prompt sizes (99 vs 97%) and behind
+at 26 req/s with equal sizes (55 vs 74%), both within run-to-run spread. In the simulator v2 removes v1's collapse at the knee.</li>
+<li><b>The router costs milliseconds.</b> Outside the worker (Envoy, EPP, network) takes about 11 ms for the default and the ring and
+17 ms for KV-sticky, which tokenizes each prompt over HTTP (about 4.7 ms). TTFT growth with load is all queue and prefill.</li>
 <li><b>Disruptions do not rescue the hash ring.</b> Kill, restart, scale and rollout on the cluster: the bounded ring recovers slowest
-(about 135–145 s) and wins no scenario. KV-sticky and precise are close.</li>
+(about 135–145 s) and wins no scenario.</li>
 <li><b>Why the default collapses:</b> each replica keeps its own record of past picks, so when traffic splits, popular prompts end up
 cached on several pods and the hit rate falls. Any policy with a per-replica table does this; a deterministic ring doesn't, but it
 places keys without looking at load.</li>

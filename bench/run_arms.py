@@ -13,7 +13,7 @@ import subprocess
 import time
 import urllib.request
 
-NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v5"   # v5: + --prompt-mix
+NS_IMG = "us-east4-docker.pkg.dev/kubeflow-dsun/llm-serving/loadgen:v6"   # v6: + records the worker timings
 URL = "http://llm-gateway.default.svc.cluster.local/v1/chat/completions"
 ARMS = pathlib.Path(__file__).with_name("arms")
 
@@ -93,6 +93,12 @@ def epp_pods():
     return live_pods("app=epp")
 
 
+EPP_HISTOGRAMS = tuple(f"llm_d_epp_{m}" for m in (
+    "request_processing_duration_seconds", "response_processing_duration_seconds", "plugin_duration_seconds",
+    "token_producer_render_duration_seconds", "kv_cache_events_processing_lag_seconds",
+    "kv_cache_index_lookup_latency_seconds"))
+
+
 def scrape_epp(pods=None, port_base=20100):
     out, procs = {}, []
     pods = epp_pods() if pods is None else pods
@@ -114,6 +120,9 @@ def scrape_epp(pods=None, port_base=20100):
             out[p] = {re.sub(r'\{.*', '', l.rsplit(" ", 1)[0]) + ("".join(re.findall(r'(?:hook|cause)="[^"]*"', l)) or ""): float(l.rsplit(" ", 1)[1])
                       for l in t.splitlines() if (l.startswith("router_") and "node_load" not in l)
                       or l.startswith("llm_d_epp_fairness_id_resolved_total")}
+            # latency histograms keep their full label set (bench/ttft_breakdown.py diffs them before/after)
+            out[p].update({l.rsplit(" ", 1)[0]: float(l.rsplit(" ", 1)[1])
+                           for l in t.splitlines() if l.startswith(EPP_HISTOGRAMS)})
     finally:
         for pr in procs:
             pr.terminate()

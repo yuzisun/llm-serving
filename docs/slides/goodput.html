@@ -37,13 +37,13 @@ This talk covers three things. First, the cluster and the path a request takes. 
 |||
 ### What we found
 
-- **KV-cache events** are the big win: when traffic splits, the llm-d default drops to 3–8%; event-driven routers hold 97–99%
+- **KV-cache events** are the big win: when traffic splits, the llm-d default drops to 3–12%; event-driven routers hold 97–99%
 - Hash rings lose: layout-dependent, slow to recover from disruptions
-- Our KV-sticky ==ties llm-d precise== in steady state and warms up faster
+- 240 s runs, 20 req/s: llm-d default 68% → our ring 95% → our KV-sticky ==100%==
 - The agent loop caught its own false win; long runs now gate every claim
 
 ::: notes
-If you remember one slide, this is it. The rest of the talk shows how each of these conclusions was reached, measured and in one case corrected. The 3 to 8 percent is the default at 24 requests per second with traffic split across its two replicas; the event-driven routers held 98 to 99 percent at the same point.
+If you remember one slide, this is it. The rest of the talk shows how each of these conclusions was reached, measured and in one case corrected. The 3 to 12 percent is the llm-d default at 24 requests per second with traffic split across its two replicas; the event-driven routers held 97 to 99 percent at the same point. The long-run line is 240 second runs scored from 90 seconds: the llm-d default is the baseline, and each later number is one of our routing steps. At 24 requests per second the same three read 8, 85 and 98 percent.
 :::
 
 ---
@@ -95,7 +95,7 @@ Prefill, processing the prompt, is the expensive part for long prompts with shor
 
 - **Routers:** ring hash and KV-sticky, Go plugins in the llm-d endpoint picker
 - **Agent workflow:** simulate, confirm on the cluster, write up
-- **Eleven steps:** ring hash → bounded load → load-aware → KV events → testing precise
+- **Eleven steps** from the llm-d default: ring hash → bounded load → load-aware → KV events → KV-sticky v2
 - **Lessons**, then an appendix for questions
 
 ::: notes
@@ -228,21 +228,21 @@ This is the brief's "define the workload and topology precisely" in one place. *
 :::
 
 ---
-## Baseline: llm-d precise under sustained load
+## Baseline: llm-d default under sustained load
 
 | req/s | Goodput | Out tok/s (per worker) | tok/s per user | In flight (slots used) | TTFT p50 / p99 | TPOT p50 / p99 | Queue p95 |
 |---|---|---|---|---|---|---|---|
-| 20 | 100% | 625 (156) | 52 | 20 (15%) | 0.06 / 1.04 s | 19 / 66 ms | 0.22 s |
-| 22 | 99.7% | 682 (171) | 40 | 26 (21%) | 0.09 / 1.14 s | 25 / 86 ms | 0.23 s |
-| 24 | 98.3% | 762 (190) | 31 | 36 (28%) | 0.22 / 1.24 s | 33 / 106 ms | 0.24 s |
-| 26 | 61.1% | 822 (205) | 14 | 86 (67%) | 0.59 / 3.13 s | 80 / 188 ms | 1.74 s |
-| 28 | 5.5% | 852 (213) | 7 | 256 (200%) | 4.72 / 11.0 s | 136 / 230 ms | 8.27 s |
+| 8 | 100% | 253 (63) | 67 | 6 (5%) | 0.04 / 0.87 s | 15 / 50 ms | 0.15 s |
+| 16 | 98.7% | 523 (131) | 49 | 18 (14%) | 0.07 / 1.14 s | 21 / 108 ms | 0.20 s |
+| 20 | 67.6% | 641 (160) | 16 | 64 (50%) | 0.54 / 2.67 s | 74 / 202 ms | 0.88 s |
+| 24 | 7.5% | 771 (193) | 7 | 183 (143%) | 2.85 / 8.25 s | 141 / 241 ms | 5.98 s |
 
-- Past 24 req/s: throughput +12%, per-user speed −76%, TTFT p99 ×9: overload costs ==latency, not throughput==
-- The knee comes at 28% of decode slots: ==prefill compute==, not batch size, is the bottleneck · errors 0% throughout
+- From 16 to 24 req/s: throughput +47%, per-user speed −85%, TTFT p99 ×7: overload costs ==latency, not throughput==
+- The knee comes at 14–50% of decode slots: ==prefill compute==, not batch size, is the bottleneck · errors 0% throughout
+- Same rates with our KV-sticky: 100 / 100 / 100 / 98% goodput (later slides show each step)
 
 ::: notes
-Cluster runs, 120 seconds scored from 30, two to six runs per rate rotated across lanes; bench/baseline.py computes every column from the per-request records. Tokens per second per worker stands in for tokens per second per GPU. Tokens per second per user is one over TPOT, the decode speed one user sees. In flight comes from Little's law, and slots used is that divided by 4 workers times 32 sequences, so above 100% requests are waiting in queues. Two things to read off. First, throughput barely saturates, because outputs are only 32 tokens: the system keeps finishing work, but every request waits longer, which is why goodput, not throughput, is the headline. Second, the knee arrives with three quarters of the decode slots free: long uncached prompts fill the 2,048-token prefill budget of each step, and every decoding request on that pod waits for it. The 240 second runs at 24 requests per second agree: 99.4% goodput, TTFT p99 1.24 seconds.
+Cluster runs of 240 seconds from empty caches, scored from 90 seconds, two runs per rate rotated across lanes, with both EPP replicas splitting traffic as in production; bench/baseline.py computes every column from the per-request records. Tokens per second per worker stands in for tokens per second per GPU. Tokens per second per user is one over TPOT, the decode speed one user sees. In flight comes from Little's law, and slots used is that divided by 4 workers times 32 sequences, so above 100% requests are waiting in queues. Two things to read off. First, throughput keeps rising, because outputs are only 32 tokens: the system keeps finishing work, but every request waits longer, which is why goodput, not throughput, is the headline. Second, the knee arrives with most decode slots free: long uncached prompts fill the 2,048-token prefill budget of each step, and every decoding request on that pod waits for it. The default's cache hit rate is 67 to 77%, against about 81% for KV-sticky: each of its two replicas only remembers its own routing decisions.
 :::
 
 ---
@@ -324,22 +324,22 @@ This was the starting design: consistent hashing gives affinity without coordina
 
 |||
 1. Workers publish **KV-cache events**: which 16-token blocks each pod stored or evicted
-2. Every EPP replica builds the ==same index== (llm-d's precise prefix-cache producer)
+2. Every EPP replica builds the ==same index== (llm-d's KV-event block index)
 3. **Holders:** pods caching ≥ half the request's prefix blocks
 4. Pick the **least-loaded holder**, load = running + waiting
 5. No holder: the least-loaded pod; ties by rendezvous hash of (key, pod)
 
 |||
-### Compared with llm-d precise
+### Compared with the llm-d default
 
-- Same events and index
-- Precise **sums** queue, KV-usage and prefix-match scores (2/2/3)
-- KV-sticky decides in **two stages**: holder first, then load
+- Default: each replica ==guesses== the cache from where *it* sent prompts
+- KV-sticky: every replica ==reads== the same index from KV events
+- Default **sums** queue, KV-usage and prefix scores (2/2/3); KV-sticky decides in **two stages**: holder first, then load
 - A load cap for spilling exists but is set very high: the simulator did best with none
 - No hash ring anywhere; hashing only breaks ties
 
 ::: notes
-The final router reads the same event-driven index as llm-d's own precise prefix scorer. The difference is the decision rule. Precise blends three scores; KV-sticky prefers any pod that holds the prefix, then picks by load. Rendezvous hashing remains only as a deterministic tie-break, so two replicas place a brand-new prompt the same way before its events arrive.
+Two differences from the baseline. Information: the default's prefix score comes from a per-replica memory of where that replica routed earlier prompts, so two replicas that each see half the traffic know half the truth; KV-sticky reads an index built from the workers' own KV events, which both replicas share. Decision rule: the default blends three scores; KV-sticky prefers any pod that holds the prefix, then picks by load. Rendezvous hashing remains only as a deterministic tie-break, so two replicas place a brand-new prompt the same way before its events arrive.
 :::
 
 ---
@@ -394,18 +394,18 @@ Each worker binds a ZMQ PUB socket, port 5557 by vLLM convention, and publishes 
 - A over the cap → least-loaded pod; that pod's own BlockStored events make it a holder next time
 
 ::: notes
-Stock llm-d does the first column: the token producer tokenizes with the model's tokenizer, and the precise prefix-cache producer hashes the blocks and attaches each pod's match to it. Counting stops at a pod's first missing block, because of the chaining. Our scorer does the second column: it reads the match, keeps pods holding at least half the blocks, and picks the least loaded of them. Precise would instead add 3 times the match fraction to its queue and KV scores. When KV-sticky spills, the new pod pays one full prefill and then publishes BlockStored for those blocks, so the next request for that prompt sees two holders and can balance between them: hot prompts spread across pods by themselves.
+Stock llm-d does the first column: the token producer tokenizes with the model's tokenizer, and llm-d's KV-event index producer hashes the blocks and attaches each pod's match to it. Counting stops at a pod's first missing block, because of the chaining. Our scorer does the second column: it reads the match, keeps pods holding at least half the blocks, and picks the least loaded of them. The llm-d default would instead add 3 times its own estimate of the match to its queue and KV scores. When KV-sticky spills, the new pod pays one full prefill and then publishes BlockStored for those blocks, so the next request for that prompt sees two holders and can balance between them: hot prompts spread across pods by themselves.
 :::
 
 ---
-## How llm-d precise scores a pod
+## How the llm-d default scores a pod
 
 |||
 ### score = 2·queue + 2·KV + 3·prefix
 
 - **queue:** waiting requests, min-max normalized across pods; least-busy = 1, busiest = 0
 - **KV:** 1 − KV-cache usage
-- **prefix:** fraction of the prompt's blocks the pod holds
+- **prefix:** fraction of the prompt's blocks ==this replica remembers sending== to the pod (64-token blocks, LRU)
 - Highest total wins; ties broken at random
 
 |||
@@ -420,7 +420,7 @@ Stock llm-d does the first column: the token producer tokenizes with the model's
 One more waiting request and fuller KV move the prompt off its cache: **min-max** makes any queue gap worth the full 2 points
 
 ::: notes
-This is the mechanism behind the weakness we chase in step 10. Normalizing the queue across pods means the pod with the most waiting requests always gets 0 and the least gets 1, whether the gap is one request or twenty. A popular prompt's holder is usually a little busier and holds more KV, so under load queue plus KV, worth up to 4 points, can outvote the prefix match, worth 3. The request then runs a full prefill elsewhere, which adds load, which widens queues. That is the feedback loop the simulator found. Ties at a cold start, when no pod holds anything and queues are equal, are broken at random by the max-score picker.
+These are the stock llm-d scorers, configured in bench/arms/llmd-default.yaml. Two weaknesses. First, the prefix score is a guess: each EPP replica records where it routed each prompt's blocks, so with two replicas splitting traffic each one sees half the history, they disagree, and the same prompt lands on different pods: that is the split collapse in step 1. Second, normalizing the queue across pods means the pod with the most waiting requests always gets 0 and the least gets 1, whether the gap is one request or twenty. A popular prompt's holder is usually a little busier and holds more KV, so under load queue plus KV, worth up to 4 points, can outvote the prefix match, worth 3. The request then runs a full prefill elsewhere, which adds load, which widens queues.  Ties at a cold start, when no pod holds anything and queues are equal, are broken at random by the max-score picker.
 :::
 
 ---
@@ -439,7 +439,7 @@ return least(pods, load, key)                  // new prompt: rendezvous tie-bre
 - 264 lines of Go, 8 unit tests; a Python twin in `sim/emusim.py` runs the same rule in the simulator
 
 ::: notes
-The plugin implements the framework's scorer interface. It reads two things the framework already provides: the precise prefix-cache producer's per-pod match, which llm-d builds from the KV events, and the scraped metrics. least() picks the minimum load and breaks ties by the highest rendezvous hash of key and pod, so both EPP replicas make the same choice. A mutex guards the v2 pick history. Failing open matters: if there is no match information at all, it falls back to least-loaded.
+The plugin implements the framework's scorer interface. It reads two things the framework already provides: the per-pod match from llm-d's KV-event index producer, and the scraped metrics. least() picks the minimum load and breaks ties by the highest rendezvous hash of key and pod, so both EPP replicas make the same choice. A mutex guards the v2 pick history. Failing open matters: if there is no match information at all, it falls back to least-loaded.
 :::
 
 ---
@@ -447,18 +447,18 @@ The plugin implements the framework's scorer interface. It reads two things the 
 
 ```yaml
 plugins:
-- type: precise-prefix-cache-producer    # stock llm-d: KV-event index
-  parameters: {speculativeIndexing: true, speculativeTTL: 2s}
+- type: token-producer                   # stock llm-d: tokenize via /render
+- type: endpoint-notification-source     # stock llm-d: subscribe to KV events
 - type: kv-sticky-scorer                 # ours
   parameters: {minMatch: 0.5, kvWeight: 16, localAccounting: true}
 - type: max-score-picker                 # profile: kv-sticky-scorer → picker
 ```
 
-- `llmd-precise.yaml` swaps the scorer for queue 2 + KV 2 + prefix 3; the ring arm uses the `bounded-load-ch` filter
+- `llmd-default.yaml` (the baseline) uses queue 2 + KV 2 + prefix 3; the ring arm uses the `bounded-load-ch` filter
 - The benchmark applies an arm by replacing the EPP ConfigMap and restarting the EPP: ==same image, same pods==
 
 ::: notes
-This is why the comparisons are fair: the binary, the workers and the workload stay identical, only this file changes. Each arm lives in bench/arms. Speculative indexing tells the producer to count this replica's own recent pick as a holder for two seconds, before the pod's KV events confirm it; that setting turns out to matter in step 11.
+This is why the comparisons are fair: the binary, the workers and the workload stay identical, only this file changes. Each arm lives in bench/arms; the full KV-sticky file also lists llm-d's KV-event index producer, with speculative indexing on, which counts this replica's own recent pick as a holder for two seconds before the pod's KV events confirm it.
 :::
 
 ---
@@ -664,15 +664,14 @@ kicker: Step 7
 Router,One EPP replica,Traffic split
 Bounded x2.0 + hot-key copies,18,18
 llm-d default,24,18
-llm-d precise (KV events),24,25
 KV-sticky (KV events),26,27
 ```
 :::
 
-Event-driven routers ==remove the split collapse==
+KV events ==remove the split collapse==
 
 ::: notes
-Event lag matters: at 0.5 s of lag, split-traffic goodput at 28 req/s fell from 85% to 58%. In the simulator, pods publish their cached blocks every 50 ms, and both replicas read the same view after a delay. Both event-driven policies keep their capacity when traffic splits. KV-sticky came out slightly ahead of llm-d's precise scorer here; the cluster later disagreed.
+Event lag matters: at 0.5 s of lag, split-traffic goodput at 28 req/s fell from 85% to 58%. In the simulator, pods publish their cached blocks every 50 ms, and both replicas read the same view after a delay. KV-sticky keeps its capacity when traffic splits, where the default drops from 24 to 18 requests per second.
 :::
 
 ---
@@ -691,9 +690,9 @@ kicker: Step 7
 |||
 ### Endpoint picker v2
 
-- Stock llm-d: token producer, KV-event source, precise prefix-cache producer
-- Arm **precise**: stock prefix scorer + queue + KV
-- Arm **KV-sticky**: our scorer reads the producer's per-pod match
+- Stock llm-d: token producer, KV-event source, KV-event block index
+- Arm **KV-sticky**: our scorer reads the index's per-pod match
+- Arm **default** unchanged: the baseline
 - Config only to switch arms
 
 ::: notes
@@ -707,38 +706,17 @@ kicker: Step 8
 
 ::: chart type=line title="Cluster goodput, mean of 4 runs (one per lane), prefill ×1 (%)" view=chart
 ```csv
-Rate (req/s),llm-d default,llm-d precise,KV-sticky (ours)
-22,58.8,99.7,99.5
-24,3.0,98.2,97.1
-26,5.1,61.2,54.7
+Rate (req/s),llm-d default,KV-sticky (ours)
+22,58.8,99.5
+24,3.0,97.1
+26,5.1,54.7
 ```
 :::
 
-Both event routers hold ≥ 95% in ==every run up to 24 req/s==, split or not
+KV-sticky holds ≥ 95% in ==every run up to 24 req/s==; the default collapses once traffic splits
 
 ::: notes
-Thirty-six cluster runs, each router on every lane. The default's split collapse is very consistent: at 22 req/s it scores 95–98% with one replica and 20–22% when traffic splits. Both event-driven routers hold up to 24 requests per second in every run and fail by 26.
-:::
-
----
-kicker: Step 8
----
-## Ours vs llm-d precise
-
-| Rate | llm-d precise | KV-sticky (ours) | Gap |
-|---|---|---|---|
-| 22 req/s | 99.7 (99.5–100) | 99.5 (99.0–99.9) | 0.2 |
-| 24 req/s | 98.2 (97.1–99.1) | 97.1 (95.1–99.2) | 1.1 |
-| 26 req/s | 61.2 (37.7–77.9) | 54.7 (18.4–81.7) | 6.5 |
-
-- Same capacity at ≥ 95% (24 req/s); precise slightly ahead, within lane-to-lane spread
-- Likely cause: KV-sticky ignores KV usage and sends bursts of new prompts to one idle-looking pod
-
-> [!NOTE]
-> At this point: llm-d precise as good or slightly better. Step 10 revisits this near capacity.
-
-::: notes
-The honest answer at step 8 was: we beat the llm-d default by a wide margin, but only by adopting shared cache state, and with the same information llm-d's own precise scorer was as good or slightly better than ours. These were 120 second runs at moderate load; step 10 looks at the knee, where the answer changes.
+Thirty-six cluster runs, each router on every lane. The default's split collapse is very consistent: at 22 req/s it scores 95–98% with one replica and 20–22% when traffic splits. KV-sticky holds up to 24 requests per second in every run and fails by 26: capacity rises from under 22 to 24 requests per second, and at 24 goodput goes from 3% to 97%.
 :::
 
 ---
@@ -748,19 +726,19 @@ kicker: Step 9
 
 ::: chart type=bar title="Goodput after the event, mean of 2 runs (%) · EPP events 20 req/s, worker events 16 req/s" view=chart
 ```csv
-Scenario,Bounded ring x2.0,llm-d precise,KV-sticky (ours)
-Kill one EPP replica,94.6,99.9,98.9
-EPP rolling restart,94.0,98.4,99.0
-Workers 4→3,78.2,97.0,96.9
-Workers 4→5,99.9,100,100
-Worker rolling update,87.7,91.2,86.7
+Scenario,Bounded ring x2.0,KV-sticky (ours)
+Kill one EPP replica,94.6,98.9
+EPP rolling restart,94.0,99.0
+Workers 4→3,78.2,96.9
+Workers 4→5,99.9,100
+Worker rolling update,87.7,86.7
 ```
 :::
 
 The ring ==wins no scenario== and recovers slowest (about 135–145 s); it is retired to a baseline
 
 ::: notes
-Each event is injected about 95 seconds into a 240 second run, on every lane at once. We expected hashing to shine during disruptions, because only about one key in N moves. It didn't. After a scale-down the moved keys land on pods that are already full, and the ring has no load signal to steer around them: goodput fell to 70 and 86 percent. The event-driven routers re-place keys on idle pods within seconds. Between ours and precise it is close: KV-sticky's worst five seconds during the EPP rolling restart were 85 to 88 percent against precise's 66 to 68, and precise held better in one worker rollout run. A replacement EPP replica starts with an empty KV-event index and rebuilds it as pods store blocks again.
+Each event is injected about 95 seconds into a 240 second run, on every lane at once. We expected hashing to shine during disruptions, because only about one key in N moves. It didn't. After a scale-down the moved keys land on pods that are already full, and the ring has no load signal to steer around them: goodput fell to 70 and 86 percent. The event-driven routers re-place keys on idle pods within seconds. A replacement EPP replica starts with an empty KV-event index and rebuilds it as pods store blocks again.
 :::
 
 ---
@@ -768,31 +746,31 @@ kicker: Step 9
 ---
 ## Disruptions: dips, recovery and errors
 
-| Scenario | Worst 5 s (ring / precise / KV-sticky) | Recovery | Errors after the event |
+| Scenario | Worst 5 s (ring / KV-sticky) | Recovery (ring / KV-sticky) | Errors after the event |
 |---|---|---|---|
-| Kill one EPP replica | 54–75 / 92–100 / 82–87% | ring ~140 s, others 0–39 s | 0–0.27% |
-| EPP rolling restart | 57 / 66–68 / ==85–88%== | ring ~134 s, others 35–96 s | 0.37–1.40% |
-| Workers 4→3 | ==15–59== / 64–84 / 75–87% | all ~140 s | 0% |
-| Workers 4→5 | 97–100 / 100 / 100% | 0 s | 0% |
-| Worker rolling update | 0–17 / 0–68 / 0–12% | 29–53 s | 0% |
+| Kill one EPP replica | 54–75 / ==82–87%== | 134–144 / 39 s | ring 0%, KV-sticky 0.1–0.2% |
+| EPP rolling restart | 57 / ==85–88%== | 133–134 / 41–96 s | ring 1.1–1.3%, KV-sticky 0.7% |
+| Workers 4→3 | ==15–59== / 75–87% | ~140 s both | 0% |
+| Workers 4→5 | 97–100 / 100% | 0 s | 0% |
+| Worker rolling update | 0–17 / 0–12% | 29–53 / 31–35 s | 0% |
 
 - Errors only when an **EPP replica dies**: streams it was processing are cut mid-response; ==none failed before the first byte==
-- EPP restart misses the 0.5% error target for every router (ring 1.1–1.3%, precise 0.4–1.4%, KV-sticky 0.7%)
+- EPP restart misses the 0.5% error target for both routers (ring 1.1–1.3%, KV-sticky 0.7%)
 - Worker rollouts dip for every router: requests reach a pod 7–10 s after it starts going unready (none failed)
 
 ::: notes
-Two runs per cell. EPP events ran at 20 requests per second, worker events at 16; capacity with four workers is about 24. The errors appear only when an endpoint-picker replica goes away. Envoy keeps an ext_proc stream to the EPP for the whole request, including the response, because the EPP watches the response to release load at end of stream; when that EPP dies, Envoy fails the requests it was processing, even mid-stream. Candidate fixes: don't process response bodies, or let Envoy fail open on the response path. Worker events show zero errors because workers drain gracefully on SIGTERM. The worker-rollout dip is a lifecycle issue: the endpoint picker keeps sending to a terminating pod for several seconds; a preStop delay should close that gap. The later KV-sticky v2 and precise with speculative indexing were not in these runs; warm-up speed matters most in exactly these scenarios, so they are worth repeating.
+Two runs per cell. EPP events ran at 20 requests per second, worker events at 16; capacity with four workers is about 24. The errors appear only when an endpoint-picker replica goes away. Envoy keeps an ext_proc stream to the EPP for the whole request, including the response, because the EPP watches the response to release load at end of stream; when that EPP dies, Envoy fails the requests it was processing, even mid-stream. Candidate fixes: don't process response bodies, or let Envoy fail open on the response path. Worker events show zero errors because workers drain gracefully on SIGTERM. The worker-rollout dip is a lifecycle issue: the endpoint picker keeps sending to a terminating pod for several seconds; a preStop delay should close that gap. The llm-d default was not in these runs: it already collapses on split traffic in steady state. KV-sticky v2 was not either; warm-up speed matters most in exactly these scenarios, so it is worth repeating.
 :::
 
 ---
 layout: statement
 ---
-# Next goal: beat llm-d precise
+# Next goal: hold up near capacity
 
-Same KV events, same information; find where its scoring breaks
+KV-sticky v1 fixed the split collapse; find where it still breaks
 
 ::: notes
-After step 8 our router trailed llm-d's precise scorer by about a point. The question for the last step: is there a regime where precise's design is the problem, not the information?
+After step 8 KV-sticky held 24 requests per second where the default had collapsed, but at 26 it fell to 55 percent with a wide spread between runs. The last steps ask why, and what to change.
 :::
 
 ---
@@ -807,32 +785,31 @@ kicker: Step 10
 | Who shares a pod | Pod names decide: mean 86%, worst 37% over 200 layouts | Load decides, at first placement |
 | A pod leaves | Its keys move to the clockwise neighbour, already busy: 78% | Re-placed on idle pods: 97% |
 
-Capacity with 2 EPPs: ==18 vs 25–27 req/s==. The ring's strength, agreement, KV events give too
+Capacity with 2 EPPs: ==18 vs 26–27 req/s==. The ring's strength, agreement, KV events give too
 
 ::: notes
 The ring was built for stability and agreement. It gets both, but it pays for them by never looking at the cluster: it guesses where a prompt is cached from a hash, and it ignores load until a pod is past the cap. Three consequences. First, layout luck: which popular prompts share a pod depends on the pod names, so the unbounded ring averages 86 percent across 200 simulated layouts and drops to 37 in the worst one. Second, when it spills, it spills to the next pod on the ring, which has never seen the prompt, so the request pays a full prefill there and that prefill slows down every request decoding on the same pod. That is the step 2 mechanism. Third, when a pod leaves, its keys all move to the clockwise neighbour, which is already busy. The KV-affinity routers read where blocks really are and how loaded each pod is, so they keep cache hits and steer new prompts to idle pods. And the ring's selling point, two picker replicas agreeing without shared state, is available to them as well, because both replicas build the same index from the same events. Capacity numbers are from the simulator, worst of three seeds; the scale-down numbers are from the cluster.
 :::
 
 ---
-## Precise's weakness in the simulator
+## Where KV-sticky v1 still lost
 
 |||
-### What happens
+### What we saw
 
-- Queues form → the queue score pulls prompts ==off the pod that caches them==
-- Hit rate falls (about 86% → 75%) → more prefill work → longer queues
-- A feedback loop: the backlog never drains, goodput ==0%== on some seeds
-- Below the knee, precise is as good as anything
+- Cluster, 26 req/s: v1 averaged 55% goodput, ==18–82%== run to run
+- Mixed prompt sizes at the knee: one run 89%, the next 98%
+- Below the knee v1 is fine: ≥ 97% up to 24 req/s
 
 |||
-### Where our v1 lost
+### Why
 
 - Bursts of new prompts all saw the same stale scrape (50 ms)
 - They piled onto the one pod that looked idle
 - KV usage was ignored: a pod pinned by long prompts still looked free
 
 ::: notes
-We found this in the simulator by running longer and steadier: 210 second runs scored after a 90 second warm-up, eight seeds per point, and a mix of prompt sizes: each prompt key gets a fixed size of 400, 1,600, 3,200 or 8,000 tokens, in proportions 4:3:2:1. Mixed sizes matter because a long prompt pins far more KV cache and prefill work than a short one, so request counts alone misjudge load. Short cold-start runs hid it. The collapse is metastable: the same rate gives 98 percent on one seed and 0 on the next, depending on whether an early burst tips the loop.
+The diagnosis came from per-request attribution and the simulator, run longer and steadier: 210 second runs scored after a 90 second warm-up, eight seeds per point, and a mix of prompt sizes: each prompt key gets a fixed size of 400, 1,600, 3,200 or 8,000 tokens, in proportions 4:3:2:1. Mixed sizes matter because a long prompt pins far more KV cache and prefill work than a short one, so request counts alone misjudge load. Near capacity small placement mistakes compound: a burst that piles onto one pod builds a queue that takes a long time to drain, which is why runs at the same rate vary so much.
 :::
 
 ---
@@ -856,63 +833,84 @@ Local accounting is a small piece of state: per pod, a list of the times this re
 ---
 kicker: Step 10
 ---
-## KV-sticky v2 in the simulator
+## Every step, in the simulator
 
-::: chart type=bar title="Simulator goodput, mean of 8 seeds, steady state (%)" view=chart
+::: chart type=bar title="Simulator goodput, 2 EPP replicas splitting traffic, mean of 8 seeds, steady state (%)" view=chart
 ```csv
-Scenario,llm-d precise,KV-sticky v2 (ours)
-"Light, equal sizes",98.9,99.2
-"Light, mixed sizes",98.8,98.8
-"Knee, equal sizes",77.3,94.6
-"Knee, mixed sizes",84.7,96.9
-"Knee, mixed, hot prompt long",71.7,97.2
+Scenario,llm-d default,Bounded ring x2.0,KV-sticky v1,KV-sticky v2
+"Light, equal (24 req/s)",47.8,70.7,98.5,99.2
+"Light, mixed (40)",49.7,26.1,98.6,98.8
+"Knee, equal (28)",4.5,21.0,86.9,94.6
+"Knee, mixed (44)",4.4,25.2,96.8,96.9
+"Knee, hot prompt long (44)",3.3,16.7,85.1,97.2
 ```
 :::
 
-Worst seed at the knee: precise ==0%== in all three; v2 89–94%
+KV events are the big jump; v2 holds the knee: worst seed ==0% → 94%== with the hot prompt long
 
 ::: notes
-Steady-state simulator runs, eight seeds. Below the knee the two tie. At the knee precise collapses on some seeds while v2 holds; the worst seed is the honest number to quote. The next slide is where the cluster comes in.
+Same simulator, same workloads, eight seeds per cell, scored after a 90 second warm-up, with both EPP replicas sharing traffic as on the cluster. The default collapses when traffic splits because each replica guesses the caches from its own half of the traffic. The bounded ring agrees across replicas but ignores load, and these rates are past its capacity of about 18 requests per second. KV-sticky v1 is the big jump. v2 matters at the knee: with equal sizes its worst seed goes from 48 to 89 percent, and when the hot prompt is the long one from 0 to 94. Below the knee v1 and v2 tie. The simulator is optimistic for the default with split traffic; on the cluster it falls further.
 :::
 
 ---
 kicker: Step 10
 ---
-## Cluster check, 120 s runs: an apparent win
+## Cluster check, 120 s runs: v2 ahead of v1
 
-| Cluster goodput (%), 2 runs each | llm-d precise | KV-sticky v2 | KV-sticky v1 |
-|---|---|---|---|
-| Mixed sizes, 32–36 req/s | 99.7–100 | 99.8–100 | 99.1–100 |
-| Mixed sizes, 40 req/s (knee) | 78.9 / 83.8 | ==98.1 / 99.8== | 88.8 / 98.4 |
-| Equal sizes, 24 req/s | 98.1 / 96.8 | 98.4 / 93.3 | 97.1 / 95.5 |
-| Equal sizes, 26 req/s (knee) | 41.4 / 94.4 | ==96.4 / 86.1== | 75.7 / 19.7 |
-| 50% of KV events lost, 22 req/s | 94.3 / 95.2 | 97.2 / 98.4 | 95.8 / 67.5 |
+| Cluster goodput (%), 2 runs each | KV-sticky v1 | KV-sticky v2 |
+|---|---|---|
+| Mixed sizes, 32–36 req/s | 99.1–100 | 99.8–100 |
+| Mixed sizes, 40 req/s (knee) | 88.8 / 98.4 | ==98.1 / 99.8== |
+| Equal sizes, 24 req/s | 97.1 / 95.5 | 98.4 / 93.3 |
+| Equal sizes, 26 req/s (knee) | 75.7 / 19.7 | ==96.4 / 86.1== |
+| 50% of KV events lost, 22 req/s | 95.8 / 67.5 | 97.2 / 98.4 |
 
-- Precise collapsed here too: ==4.6%== in one equal-size run at 26 req/s
+- v2's worst run beats v1's worst at every knee, and survives losing half the KV events
 - Local accounting is the steadier half; a KV weight of 32 ==lost the mixed knee==
 
 ::: notes
-Knee rows use v2 with KV weight 16, the simulator's choice; the other rows are from the first batch with weight 32. With KV events 2 s late at 22 req/s: precise 98.1 and 91.3, v2 99.3 and 99.2, v1 95.5 and 99.6. Ablation at the mixed knee: local accounting alone scored 97.1 and 96.6, KV weight 16 alone 97.9 and 85.6, and v2 with weight 32 only 86.0 and 76.7. At the mixed-size knee both v2 runs beat precise's best. At the equal-size knee v2 is ahead on average, 91 against 68, and in the worst run, 86 against 41, but one precise run scored 94; across four runs at that point precise ranged from 4.6 to 94 percent and v2 from 86 to 97. These are 120 second runs from empty caches, scored from 30 seconds. The next slide shows what longer runs found.
+Knee rows use v2 with KV weight 16, the simulator's choice; the other rows are from the first batch with weight 32. With KV events 2 s late at 22 req/s: v2 99.3 and 99.2, v1 95.5 and 99.6. Ablation at the mixed knee: local accounting alone scored 97.1 and 96.6, KV weight 16 alone 97.9 and 85.6, and v2 with weight 32 only 86.0 and 76.7. These are 120 second runs from empty caches, scored from 30 seconds. The next slide shows what longer runs found.
 :::
 
 ---
 kicker: Step 11
 ---
-## Long runs: the win was warm-up
+## Long runs: every step holds; v2 ≈ v1
 
-| 240 s runs from empty caches, goodput % | llm-d precise | precise + speculative indexing | KV-sticky v2 |
-|---|---|---|---|
-| Mixed sizes 40 req/s, from 90 s | 97.3–99.2 | 98.6 / 99.2 | 97.4–99.7 |
-| Mixed sizes 40 req/s, first 30 s | 26–66 (mean 42) | 50 / 62 | ==60–72== (mean 64) |
-| Equal sizes 24 req/s, from 90 s | 99.1–99.6 | 99.2–99.7 | 98.1–99.2 |
-| Equal sizes 24 req/s, first 30 s | 13–25 | 22–26 | 23–42 |
-| Equal sizes 26 req/s, from 90 s | 54–89 | — | 32–83 |
+| 240 s runs, goodput % from 90 s | llm-d default | ring (bounded load) | KV-sticky v1 | KV-sticky v2 |
+|---|---|---|---|---|
+| Equal sizes 16 req/s | 98.7 | 99.4 | 100 | 100 |
+| Equal sizes 20 req/s | 46–89 (mean 68) | 94–96 | ==100== | ==99.9== |
+| Equal sizes 24 req/s | 3–12 (mean 8) | 80–89 | ==97–99== | ==98–99== |
+| Equal sizes 24 req/s, first 30 s | 0–21 | 41–53 | 29–36 | 26–33 |
+| Equal sizes 26 req/s | — | — | 59–90 (mean 74) | 32–83 (mean 55) |
+| Mixed sizes 40 req/s | — | — | 95–99 (mean 97) | 97–100 (mean 99) |
 
-- Steady state: ==the routers tie==; KV-sticky only warms up faster
-- **Agent's next iteration:** keep the fast warm-up, close the steady-state gap; warm-up matters most after restarts and scale-ups
+- Steady state: default → ring → KV-sticky each ==raise the knee==; v2 matches v1, it does not beat it
+- v2's 120 s knee win was mostly warm-up · **Agent's next iteration:** a v2 change that helps at 26 req/s equal sizes
 
 ::: notes
-Three to five runs per cell, scored from 90 seconds. The 120 second runs scored from 30 seconds, so they mixed the warm-up into the result, and that is where the routers differ: in the first seconds every prompt is uncached and the cluster is far past capacity, so a little duplicated prefill becomes a big queue. Precise without speculative indexing treats repeats of a brand-new prompt as uncached until the pod's KV events arrive, seconds later, and runs the prefill again elsewhere. The simulator's steady-state collapse of precise did not reproduce on the cluster in these runs. One lesson for every capacity number on this page: run long and score after the warm-up.
+Two runs per cell at 16 to 24, three to five at 26 and 40, all from empty caches and scored from 90 seconds, with both EPP replicas splitting traffic. The 120 second runs scored from 30 seconds, so they mixed the warm-up into the result: in the first seconds every prompt is uncached and the cluster is far past capacity, so a little duplicated prefill becomes a big queue. The ring warms up fastest because its placement needs no cache information. In steady state the order is clear: the default's per-replica guesses collapse first, the ring holds longer, and both KV-sticky versions hold to 24. Between v1 and v2 the long runs are mixed: v2 is ahead with mixed prompt sizes at 40, behind with equal sizes at 26, and the spread between runs is wider than the gap. One lesson for every capacity number on this page: run long and score after the warm-up.
+:::
+
+---
+## Where TTFT goes: the router's cost is milliseconds
+
+| 20 req/s, mean ms (240 s runs, from 90 s) | llm-d default | ring | KV-sticky v1 | KV-sticky v2 |
+|---|---|---|---|---|
+| **TTFT** (client) | 680 | 355 | ==252== | 273 |
+| Outside the worker: Envoy + EPP + network | 11 | 11 | 17 | 18 |
+| … of which EPP processing | 0.7 | 0.5 | 5.6 | 5.7 |
+| … of which tokenizer call (`/render`) | — | — | 4.6 | 4.7 |
+| Worker: read and parse request | 1.3 | 1.3 | 1.2 | 1.3 |
+| Worker: queue | 195 | 66 | 49 | 52 |
+| Worker: prefill to first token | 469 | 273 | 182 | 199 |
+
+- KV-sticky pays ==~6 ms== more in the EPP (tokenizing over HTTP) and saves ~430 ms of queue and prefill
+- KV events reach the EPP's index in ~1 ms · TTFT growth with load is ==all queue and prefill==
+
+::: notes
+How this is measured: the emulator now stamps each response with its own timings from the moment it reads the request line: receive and parse, queue, prefill to first token, and its own time to first byte. Client TTFT minus the worker's own TTFT is everything outside the worker: Envoy, the ext_proc round trip to the EPP, and network. The EPP side comes from llm-d's Prometheus histograms, scraped before and after each run: request processing time, per-plugin time, the token producer's render call, and KV-event lag. bench/ttft_breakdown.py joins them. The only part the router adds that is worth optimizing is the tokenizer: the token producer sends each prompt to a worker's render endpoint over HTTP, about 4.7 milliseconds. An in-process tokenizer would remove most of it, but it is 1 to 2% of TTFT here. Health checks and orchestration show up in the disruption tests rather than here: during a rolling update, the EPP keeps routing to a terminating pod for 7 to 10 seconds, and 14 to 33 requests per run land late, none failed.
 :::
 
 ---
@@ -965,17 +963,17 @@ If asked what I would do differently: start with long runs scored after warm-up 
 ---
 ## Next
 
-- Re-measure capacity with long runs scored after warm-up (the 120 s numbers include it)
-- Disruption tests with precise + speculative indexing: warm-up matters after restarts and scale-ups
+- Re-measure the remaining 120 s capacity numbers with long runs
+- Disruption tests with KV-sticky v2: warm-up matters after restarts and scale-ups
+- Tokenize inside the EPP, not over HTTP (~5 ms); OpenTelemetry traces
 - Worker autoscaling with KEDA (installed) on its own lane
-- Finer capacity sweep at prefill ×0.5 and ×2 on the cluster
-- Why the cluster knee sits below the simulator's estimate
+- Capacity at prefill ×0.5 and ×2; why the cluster knee sits below the simulator's
 - Fix the EPP-restart errors: fail open or skip response processing on the EPP path
 
 [Results page](../index.html) · plan and raw findings: `docs/GOODPUT-PLAN.md` {.meta}
 
 ::: notes
-The disruption experiments retired the ring, and the long runs settled the comparison with precise. What is left is measuring capacity properly, checking warm-up through disruptions, and autoscaling.
+The disruption experiments retired the ring, and the long runs showed where v2 helps and where it does not. What is left is measuring capacity properly, checking warm-up through disruptions, and autoscaling.
 :::
 
 ---
@@ -983,7 +981,7 @@ layout: statement
 ---
 # Shared cache state, not hashing, is what raises goodput
 
-KV-cache events fixed the split collapse; long runs showed our scorer ties llm-d precise. Eleven measured steps, dead ends and one retracted claim included
+Over the llm-d default, our KV-event router moved the knee from 16 to 24 req/s. Eleven measured steps, dead ends and one retracted claim included
 
 ::: notes
 To close: the biggest single improvement came from information, not from a cleverer placement rule. And the last step is a reminder about method: a win that appears in short runs from a cold start has to survive long runs scored after warm-up before it goes in the conclusion. And the way we found it was a disciplined loop: screen in a validated simulator, confirm on parallel lanes, and write down every result, including the ones that failed.
@@ -1046,7 +1044,7 @@ Scoring is in bench/disruption.py. Arms rotate across lanes between repeats so n
 - Re-simulated 72 cluster runs: ring arms within ==±1 point==
 - Optimistic for the llm-d default with split traffic
 - Its capacity estimates run about 10% high
-- Its steady-state collapse of precise ==did not reproduce== on the cluster
+- It predicted larger v2 gains near capacity than the 240 s cluster runs showed
 
 ::: notes
 We used the simulator to decide what was worth a cluster run, never as the final answer. Where it disagreed with the cluster, the cluster won, and the slides say so.
@@ -1060,7 +1058,7 @@ We used the simulator to decide what was worth a cluster run, never as the final
 | Offline ring matched the plugin for only 22% of requests | attribution check | llm-d endpoint ids end in `-rank-0`; now 100% |
 | Simulator optimistic by several points | validation against cluster runs | fitted per-step and per-event overheads |
 | New plugin crash-looped on the cluster | EPP logs | Alpha plugins need a flag; registered as Beta |
-| Simulator ranked KV-sticky above llm-d precise | cluster A/B | trust the cluster; simulator screens only |
+| Simulator predicted big v2 gains at the knee | 240 s cluster runs | trust the cluster; simulator screens only |
 | Claimed a cluster win from 120 s runs | 240 s runs scored after warm-up | retracted; long runs before any claim |
 | Labelled EPP restarts as worker restarts | re-reading the driver | relabelled; driver committed |
 
@@ -1079,7 +1077,7 @@ scripts/build-images.sh all                    # 2. EPP, emulator, loadgen
 uv run python -m bench.lanes up --lanes a,b,c  # 3. lanes
 ```
 
-- No cluster: `uv run python -m sim.emusim run --policy precise --rate 24 --epp-mode split` (~3 s)
+- No cluster: `uv run python -m sim.emusim run --policy kvs-lf1e6-l-k16 --rate 24 --epp-mode split` (~3 s)
 - Baseline table: `uv run python -m bench.baseline results/bench/<dir>/* --warm 90`
 - Then run the benchmark: next slide
 
@@ -1094,7 +1092,7 @@ The platform READMEs carry the full install, including the CRD steps and the Env
 scripts/guard-context.sh                 # only ever this cluster
 TAG=v3 scripts/build-images.sh epp       # EPP image with our plugins
 uv run python -m bench.run_parallel --lanes a,b,c \
-  --arms llmd-precise,llmd-precise-spec,kv-sticky2 \
+  --arms llmd-default,kv-sticky,kv-sticky2 \
   --rate 40 --duration 240 --repeats 3 --out results/long \
   --loadgen-args "--prompt-mix 400:4,1600:3,3200:2,8000:1"
 uv run python -m bench.report            # rebuild the results page

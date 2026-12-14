@@ -35,4 +35,9 @@ def test_end_to_end_against_emulator_records_ttft_tpot_and_hits():
     assert all(r["served_by"] == s.served_by and r["prompt_tokens"] > 0 for r in recs)
     assert any(r["cached_tokens"] > 0 for r in recs) and any(r["cached_tokens"] == 0 for r in recs)
     assert all(r["co_prefill_tokens"] >= 0 for r in recs)
+    # the worker's share of TTFT: parts are non-negative, add up to at most the server TTFT, which the client sees
+    for r in recs:
+        assert min(r["recv_s"], r["queue_s"], r["prefill_s"]) >= 0
+        assert r["recv_s"] + r["queue_s"] + r["prefill_s"] <= r["server_ttft_s"] + 1e-3
+        assert r["server_ttft_s"] <= r["ttft"] + 1e-3
     json.dumps(recs)

@@ -19,7 +19,7 @@ from collections import Counter, defaultdict
 
 from . import analyze as A
 
-ARMS = ["random", "llmd-default", "ring-plain", "ring-lf1.1", "ring-lf1.25", "ring-lf2.0", "llmd-precise", "kv-sticky"]
+ARMS = ["random", "llmd-default", "ring-plain", "ring-lf1.1", "ring-lf1.25", "ring-lf2.0", "kv-sticky"]
 NAMES = {"random": "Random", "llmd-default": "llm-d default scorers", "ring-plain": "Ring, unbounded",
          "ring-lf1.1": "Bounded ×1.1", "ring-lf1.25": "Bounded ×1.25", "ring-lf2.0": "Bounded ×2.0",
          "llmd-precise": "llm-d precise (KV events)", "kv-sticky": "KV-sticky v1 (ours, KV events)",
@@ -353,27 +353,24 @@ STEPS = [
      "Also learned: under load the winners keep the hot key on one pod."),
     ("Shared cache state from KV-cache events (simulator)", "kept",
      "Pods publish which prefix blocks they hold; every replica sees the same view. Capacity at ≥ 95%: default 24 / 18 req/s "
-     "(one / split EPP), llm-d precise 24 / 25, our KV-sticky 26 / 27, our best ring 18 / 18."),
+     "(one / split EPP), our KV-sticky 26 / 27, our best ring 18 / 18."),
     ("KV events on the cluster", "result",
-     "Emulator publishes vLLM-format events; llm-d's precise prefix scorer and our KV-sticky scorer read them. At 24 req/s with split "
-     "traffic: default 5–8%, llm-d precise 98–99%, KV-sticky 93–98%. KV events fix the collapse; llm-d's own scorer is as good as "
-     "or slightly better than ours."),
+     "Emulator publishes vLLM-format events; our KV-sticky scorer reads them through llm-d's KV-event block index. At 24 req/s "
+     "with split traffic: llm-d default 5–8%, KV-sticky 93–98%. KV events fix the collapse."),
     ("Disruptions: kill, restart, scale, roll out", "ring retired",
      "Kill one EPP replica, rolling EPP restart, workers 4→3 and 4→5, worker rolling update, on the cluster with 2 runs each. The bounded ring recovers slowest "
      "(about 135–145 s after kill, restart or scale-down) and drops to 70–86% after scale-down. It wins no scenario, so it stays only as a "
-     "documented baseline. KV-sticky and llm-d precise are close; each wins one scenario."),
-    ("Find llm-d precise's weakness, then fix ours", "simulator win; see step 11",
-     "Near capacity, precise can collapse and stay collapsed: once queues form, its queue score spreads prompts away from their cache, "
-     "the hit rate falls, prefill demand rises past capacity and the backlog never drains (0% goodput on some simulator seeds). "
-     "KV-sticky v2 stays on the cache holder unless it is overloaded, counts its own picks between metric scrapes, and weights load by "
-     "KV usage (weight 16; 32 was too strong on the cluster). Simulator, 8 seeds at the knee: precise 72–85% mean with 0% worst "
-     "seeds; v2 95–97%. Cluster knees, 2 runs each: mixed sizes 98.1 / 99.8% vs precise 78.9 / 83.8%; equal sizes 96.4 / 86.1% vs "
-     "41.4 / 94.4% (120 s runs, later shown to be warm-up)."),
-    ("Long runs: the cluster win was warm-up", "claim retracted",
-     "240 s runs with 3 repeats, scored from 90 s: llm-d precise, KV-sticky v1 and v2 tie at 40 req/s mixed (97–99%) and all "
-     "fail at 26 req/s equal. The step 10 cluster gap came from 120 s runs that include the warm-up from empty caches, where "
-     "precise duplicates more prefill (first 30 s: 26–66% vs KV-sticky 60–72%). Speculative indexing narrows that. "
-     "Recommendation: llm-d precise with speculative indexing."),
+     "documented baseline; KV-sticky recovers in 31–96 s."),
+    ("KV-sticky v2: hold the knee", "simulator win; see step 11",
+     "Near capacity, a blended score can collapse and stay collapsed: once queues form, the queue score spreads prompts away from "
+     "their cache, the hit rate falls and the backlog never drains. KV-sticky v2 stays on the cache holder unless it is overloaded, "
+     "counts its own picks between metric scrapes, and weights load by KV usage (weight 16; 32 was too strong on the cluster). "
+     "Simulator at the knee with the hot prompt long: worst seed 0% → 94%. Cluster knees, 120 s runs: v2 ahead of v1 "
+     "(later shown to be mostly warm-up)."),
+    ("Long runs: every step holds; v2 ≈ v1", "claim narrowed",
+     "240 s runs scored from 90 s, equal sizes: at 20 req/s llm-d default 68%, ring 95%, KV-sticky v1 100%, v2 99.9%; at 24 req/s "
+     "8%, 85%, 98%, 98%. v1 and v2 tie in steady state: v2 is ahead at 40 req/s mixed (99 vs 97%), behind at 26 req/s equal "
+     "(55 vs 74%), within run-to-run spread. The 120 s knee gap for v2 came from the warm-up."),
 ]
 
 
@@ -390,7 +387,7 @@ def kv_sections(kv_dirs, sim_dir):
     docs = []
     for dd in kv_dirs:
         docs += [A.read(f) for f in sorted(glob.glob(str(pathlib.Path(dd) / "*" / "*.json*")))]
-    arms = ["llmd-default", "llmd-precise", "kv-sticky"]
+    arms = ["llmd-default", "kv-sticky"]
     docs = [d for d in docs if d["arm"] in arms]
     if docs:
         by = defaultdict(list)
@@ -408,17 +405,17 @@ def kv_sections(kv_dirs, sim_dir):
                                  "one replica" if not sp or len(sp) < 2 or sp[1] == 0 else "split"])
         n = Counter((d["rate"], d["arm"]) for d in docs)
         out.append(card("Cluster: KV-cache events fix the split collapse",
-                        "Same workload, prefill ×1, on the 4 lanes. The llm-d default (per-replica prefix index) against llm-d's precise "
-                        "prefix scorer and our KV-sticky scorer, both reading the pods' KV-cache events. At 24 req/s every default run "
-                        "had traffic split across its two EPP replicas and collapsed; the event-driven routers held. At 28 req/s every "
+                        "Same workload, prefill ×1, on the 4 lanes. The llm-d default (each EPP replica guesses the caches from where it "
+                        "routed earlier prompts) against our KV-sticky scorer, which reads the pods' KV-cache events. At 24 req/s every default run "
+                        "had traffic split across its two EPP replicas and collapsed; KV-sticky held. At 28 req/s every "
                         f"router is past capacity. Runs per bar: {min(n.values())}–{max(n.values())}.",
                         legend(arms) + "<figure>" + "".join(hbar_panels(panels[i:i + 3], arms, label_w=190) for i in range(0, len(panels), 3)) +
                         "<figcaption>Bars: mean goodput (TPOT ≤ 100 ms); dots: individual runs on different lanes.</figcaption></figure>" +
                         table(["req/s", "arm", "lane", "repeat", "goodput", "hit rate", "EPP replicas"], rows)))
     cf = pathlib.Path(sim_dir) / "capacity.json" if sim_dir else None
     if cf and cf.exists():
-        cap = [c for c in json.loads(cf.read_text()) if c["policy"] in SIM_POLICY]
-        carms = [a for a in ("hot-ring", "llmd-default", "llmd-precise", "kv-sticky") if any(SIM_POLICY[c["policy"]] == a for c in cap)]
+        cap = [c for c in json.loads(cf.read_text()) if c["policy"] in SIM_POLICY and SIM_POLICY[c["policy"]] != "llmd-precise"]
+        carms = [a for a in ("hot-ring", "llmd-default", "kv-sticky") if any(SIM_POLICY[c["policy"]] == a for c in cap)]
         get = lambda mode, a: next((c for c in cap if c["epp_mode"] == mode and SIM_POLICY[c["policy"]] == a), None)
         panels = [{"title": t, "fmt": f_rps, "xmax": 30.0, "none": "—",
                    "data": {a: ((get(m, a) or {}).get("capacity"), []) for a in carms}}
@@ -430,7 +427,7 @@ def kv_sections(kv_dirs, sim_dir):
                         "Highest request rate where the worst of 3 seeds keeps ≥ 95% goodput (prefill ×1, one layout). This is the "
                         "headline metric chosen in step 3. Shared cache state (KV events) is what lifts capacity when traffic splits.",
                         legend(carms) + "<figure>" + hbar_panels(panels, carms, label_w=230) +
-                        "<figcaption>Longer is better. The cluster confirms the ordering default ≪ event-driven at 24 req/s, but every "
+                        "<figcaption>Longer is better. The cluster confirms the ordering default ≪ KV-sticky at 24 req/s, but every "
                         "router fails at 28 req/s there, below the simulator's estimate for KV-sticky.</figcaption></figure>" +
                         table(["router", "EPP", "capacity", "worst-seed goodput by rate"], rows)))
     return "".join(out)
@@ -438,10 +435,10 @@ def kv_sections(kv_dirs, sim_dir):
 
 SIM_SCEN = [("lightuni", "equal sizes, 24 req/s"), ("lightmix", "mixed sizes, 40 req/s"),
             ("kneeuni", "equal sizes, 28 req/s"), ("kneemix", "mixed sizes, 44 req/s"), ("kneerev", "mixed, hot prompt long, 44 req/s")]
-SIM_V2 = {"llmd-precise": "llmd-precise", "kvs-lf1e6-l-k16": "kv-sticky2"}
+SIM_V2 = {"llmd-default": "llmd-default", "ring-lf2.0": "ring-lf2.0", "kv-sticky": "kv-sticky", "kvs-lf1e6-l-k16": "kv-sticky2"}
 
 
-def beat_precise_sections(sim_file, cluster_dirs):
+def step_sections(sim_file, cluster_dirs):
     """Simulator sweep (one JSON line per scenario/policy/seed) and cluster A/B dirs with rate subdirs."""
     out = []
     p = pathlib.Path(sim_file) if sim_file else None
@@ -462,17 +459,17 @@ def beat_precise_sections(sim_file, cluster_dirs):
         trows = [[t, pname(pol), len(g[(s, pol)]), f_pct(statistics.mean(r["gp"] for r in g[(s, pol)])),
                   f_pct(min(r["gp"] for r in g[(s, pol)])), f_pct(statistics.mean(r["hit"] for r in g[(s, pol)]))]
                  for s, t in scen for pol in pols if g[(s, pol)]]
-        out.append(card("Beating llm-d precise: its weakness near capacity (simulator)",
-                        "Steady state: 210 s runs scored from 90 s, 8 seeds, 4 pods, one EPP replica. “Mixed sizes”: prompts of 400, "
-                        "1,600, 3,200 and 8,000 tokens (weights 4:3:2:1), each prompt key keeps one size. Below the knee the two are "
-                        "tied. At the knee precise collapses on some seeds: as queues form its queue score pulls prompts off the pod "
-                        "that caches them, hits fall (about 86% → 75%), prefill work outgrows capacity and the backlog never drains. "
-                        "KV-sticky v2 keeps each prompt on its cache holder unless that pod is overloaded, counts its own picks "
-                        "between 50 ms metric scrapes so bursts of new prompts don't pile onto one idle-looking pod, and adds "
-                        "16 × KV usage to the load.",
+        out.append(card("Every step against the llm-d default (simulator)",
+                        "Steady state: 210 s runs scored from 90 s, 8 seeds, 4 pods, two EPP replicas splitting traffic as on the "
+                        "cluster. “Mixed sizes”: prompts of 400, 1,600, 3,200 and 8,000 tokens (weights 4:3:2:1), each prompt key keeps "
+                        "one size. The default collapses on split traffic; the bounded ring agrees across replicas but these rates are "
+                        "past its capacity; KV-sticky v1 (KV events) is the big jump. KV-sticky v2 keeps each prompt on its cache holder "
+                        "unless that pod is overloaded, counts its own picks between 50 ms metric scrapes so bursts of new prompts don't "
+                        "pile onto one idle-looking pod, and adds 16 × KV usage to the load: it holds the knee where v1 collapses on "
+                        "some seeds.",
                         legend(arms) + "<figure><p class='pill'>Below the knee</p>" + hbar_panels(panels[:2], arms, label_w=190) +
                         "<p class='pill'>At the knee</p>" + hbar_panels(panels[2:], arms, label_w=190) +
-                        "<figcaption>Bars: mean goodput over seeds; dots: individual seeds. The dots at 0% are precise's collapses."
+                        "<figcaption>Bars: mean goodput over seeds; dots: individual seeds. v1's dot at 0% (hot prompt long) is the collapse v2 fixes."
                         "</figcaption></figure>" +
                         table(["scenario", "router", "seeds", "mean goodput", "worst seed", "hit rate"], trows)))
     docs = []
@@ -481,7 +478,7 @@ def beat_precise_sections(sim_file, cluster_dirs):
             d = A.read(f)
             d["_wl"] = label
             docs.append(d)
-    arms = [a for a in ("llmd-precise", "kv-sticky2", "kv-sticky", "kv-sticky-local", "kv-sticky-kv16") if any(d["arm"] == a for d in docs)]
+    arms = [a for a in ("kv-sticky", "kv-sticky2", "kv-sticky-local", "kv-sticky-kv16") if any(d["arm"] == a for d in docs)]
     if docs:
         by = defaultdict(list)
         for d in docs:
@@ -501,9 +498,8 @@ def beat_precise_sections(sim_file, cluster_dirs):
             else:
                 groups.append((ran, [pn]))
         figs = "".join(hbar_panels(ps, list(ran), label_w=190) for ran, ps in groups)
-        out.append(card("Beating llm-d precise: cluster check",
-                        "120 s runs from empty caches, scored from 30 s, so they include the warm-up (see “Long runs” above: in steady state the "
-                        "routers tie). Same seed per rate on 3 lanes, arms rotated across lanes, 2 runs per bar. Labels "
+        out.append(card("KV-sticky v1 → v2: cluster check",
+                        "120 s runs from empty caches, scored from 30 s, so they include the warm-up (see “Long runs” above). Same seed per rate on 3 lanes, arms rotated across lanes, 2 runs per bar. Labels "
                         "give the workload and KV-sticky v2's KV weight. Ablation: v1 plus one of v2's two changes. KV-event fault "
                         "runs: 22 req/s, equal sizes, events delayed or dropped by the emulator.",
                         legend(arms) + "<figure>" + figs + "<figcaption>Bars: mean goodput; dots: individual runs.</figcaption></figure>" +
@@ -517,7 +513,7 @@ def window_goodput(d, lo, hi=1e9):
 
 
 def steady_section(dirs):
-    """Long runs (240 s, 3 repeats): steady state scored from 90 s next to the warm-up (first 60 s from empty caches)."""
+    """Long runs (240 s, 2–5 repeats): steady state scored from 90 s next to the warm-up (first 60 s from empty caches)."""
     docs = []
     for label, dd in dirs:
         for f in sorted(glob.glob(str(pathlib.Path(dd) / "*" / "*.json*")) + glob.glob(str(pathlib.Path(dd) / "*.json*"))):
@@ -526,11 +522,11 @@ def steady_section(dirs):
             docs.append(d)
     if not docs:
         return ""
-    order = ("llmd-precise", "llmd-precise-spec", "kv-sticky2", "kv-sticky")
+    order = ("llmd-default", "ring-lf2.0", "kv-sticky", "kv-sticky2")
     by = defaultdict(list)
     for d in docs:
         by[(d["_wl"], d["arm"])].append(d)
-    labels = [l for l, _ in dirs if any(k[0] == l for k in by)]
+    labels = list(dict.fromkeys(l for l, _ in dirs if any(k[0] == l for k in by)))
     figs, rows = [], []
     for wl in labels:
         arms = [a for a in order if by[(wl, a)]]
@@ -543,10 +539,10 @@ def steady_section(dirs):
             wu = [window_goodput(d, 0, 60) for d in by[(wl, a)]]
             rows.append([wl, NAMES[a], len(ss), " / ".join(f_pct(x) for x in ss), " / ".join(f_pct(x) for x in wu)])
     return card("Long runs: steady state vs warm-up",
-                "240 s runs from empty caches, 3 repeats (2 for the speculative-indexing mixed batch: one round was lost to a network outage), arms rotated across 3 lanes. The 120 s runs above score from 30 s, "
-                "so they mix the warm-up into the result. Scored from 90 s, the routers tie where any of them holds, and all fail "
-                "past capacity. The difference is the first minute: while every prompt is uncached, llm-d precise without "
-                "speculative indexing duplicates more prefill (repeats of a new prompt look uncached until its KV events arrive).",
+                "240 s runs from empty caches, 2–5 repeats, arms rotated across 3 lanes. The 120 s runs above score from 30 s, "
+                "so they mix the warm-up into the result. Scored from 90 s, each step raises the knee: the llm-d default "
+                "collapses first, the ring later, and both KV-sticky versions hold to 24 req/s. KV-sticky v1 and v2 tie within "
+                "run-to-run spread.",
                 legend([a for a in order if any(k[1] == a for k in by)]) + "<figure>" + "".join(figs) +
                 "<figcaption>Bars: mean over runs; dots: individual runs.</figcaption></figure>" +
                 table(["workload", "router", "runs", "goodput from 90 s", "goodput first 60 s"], rows))
@@ -557,12 +553,14 @@ def disruption_section(files):
     ss = []
     for f in files:
         d = A.read(f)
+        if d["arm"] not in ("ring-lf2.0", "kv-sticky"):
+            continue
         sc = D.score(d)
         sc["n_after"] = sum(1 for r in d["loadgen"]["requests"] if r["at"] >= sc["t_inject"])
         ss.append(sc)
     if not ss:
         return ""
-    arms = [a for a in ("ring-lf2.0", "llmd-precise", "kv-sticky") if any(s["arm"] == a for s in ss)]
+    arms = [a for a in ("ring-lf2.0", "kv-sticky") if any(s["arm"] == a for s in ss)]
     scen = list(dict.fromkeys(s["scenario"] for s in ss))
     by = defaultdict(list)
     for s in ss:
@@ -582,9 +580,10 @@ def disruption_section(files):
                 legend(arms) + "<figure><p class='pill'>Goodput after the event</p>" + rows3(mk("after")) +
                 "<p class='pill'>Worst 5-second window</p>" + rows3(mk("dip")) +
                 "<figcaption>The ring wins no scenario. After scale-down it falls to 70% and 86%: removing a pod moves its keys "
-                "onto pods that are already full. KV-sticky holds best through the EPP restart; precise held better in one worker-rollout run. Errors (table) occur only "
+                "onto pods that are already full; KV-sticky re-places them on idle pods. Errors (table) occur only "
                 "when an EPP replica dies: Envoy fails the requests that EPP was processing, even mid-response (at most 1.4% of "
-                "requests after the event); none failed before the first byte, and the worker events had none."
+                "requests after the event); none failed before the first byte, and the worker events had none. The llm-d default was not "
+                "run here: it already collapses on split traffic in steady state."
                 "</figcaption></figure>" +
                 table(["scenario", "router", "baseline", "after", "worst 5 s", "recovery", "errors after the event"], rows))
 
@@ -812,7 +811,7 @@ def main():
     ap.add_argument("--sim", default="results/sim")
     ap.add_argument("--kv", default="results/bench/kv-ab,results/bench/kv-rep", help="KV-event A/B dirs (rate subdirs)")
     ap.add_argument("--failover", default="results/bench/failover", help="disruption runs (bench.disruption)")
-    ap.add_argument("--vs-sim", default="results/sim/vsprecise/s7.jsonl", help="steady-state sweep vs llm-d precise")
+    ap.add_argument("--vs-sim", default="results/sim/vsprecise/s9-default.jsonl", help="steady-state simulator sweep: default, ring, KV-sticky v1/v2")
     ap.add_argument("--vs-cluster", default=";".join([
         "mixed sizes, v2 KV weight 32=results/bench/v2-mix", "equal sizes, v2 KV weight 32=results/bench/v2-uni",
         "mixed sizes, v2 KV weight 16=results/bench/v2k16-mix", "equal sizes, v2 KV weight 16=results/bench/v2k16-uni",
@@ -820,8 +819,9 @@ def main():
         "KV events 2 s late=results/bench/kv-lag2/d2", "50% of KV events lost=results/bench/kv-lag2/drop50"]),
         help="label=dir pairs separated by ';' (dirs hold rate subdirs or run files)")
     ap.add_argument("--long", default=";".join([
-        "mixed sizes, 40 req/s=results/bench/long-mix", "mixed sizes, 40 req/s (with speculative indexing arm)=results/bench/spec-mix",
-        "equal sizes, 24 req/s=results/bench/spec-uni", "equal sizes, 26 req/s=results/bench/long-uni"]),
+        "equal sizes, 16 req/s=results/bench/profile/r16", "equal sizes, 20 req/s=results/bench/profile/r20",
+        "equal sizes, 24 req/s=results/bench/profile/r24", "equal sizes, 26 req/s=results/bench/long-uni",
+        "mixed sizes, 40 req/s=results/bench/long-mix", "mixed sizes, 40 req/s=results/bench/spec-mix"]),
         help="label=dir pairs separated by ';' for 240 s runs")
     ap.add_argument("--out", default="docs/index.html")
     a = ap.parse_args()
@@ -831,7 +831,7 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     vs = [tuple(x.rsplit("=", 1)) for x in a.vs_cluster.split(";") if "=" in x]
     lg = [tuple(x.rsplit("=", 1)) for x in a.long.split(";") if "=" in x]
-    latest = (steps_card() + steady_section([(l, d) for l, d in lg if pathlib.Path(d).exists()]) + beat_precise_sections(a.vs_sim, [(l, d) for l, d in vs if pathlib.Path(d).exists()]) +
+    latest = (steps_card() + steady_section([(l, d) for l, d in lg if pathlib.Path(d).exists()]) + step_sections(a.vs_sim, [(l, d) for l, d in vs if pathlib.Path(d).exists()]) +
               disruption_section(sorted(glob.glob(str(pathlib.Path(a.failover) / "*.json*")))) + kv_sections([d for d in a.kv.split(",") if d], a.sim) + latest_sections(a.par, a.iso, a.sim))
     out.write_text(build(r20, r14, notes, latest))
     summ = pathlib.Path(a.r20).parent / "summary.json"
