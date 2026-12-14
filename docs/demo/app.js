@@ -6,8 +6,8 @@ const ARMS = {   // colour slots match the cluster results page: the colour foll
   "llmd-default": { name: "llm-d default", slot: 2 },
   "ring-plain": { name: "Ring, unbounded", slot: 3 },
   "ring-lf2.0": { name: "Bounded ring ×2.0", slot: 6 },
-  "llmd-precise": { name: "llm-d precise (KV events)", slot: 7 },
-  "kv-sticky": { name: "KV-sticky (ours)", slot: 8 },
+  "kv-sticky": { name: "KV-sticky v1 (ours)", slot: 8 },
+  "kv-sticky2": { name: "KV-sticky v2 (ours)", slot: 7 },
 };
 const ORDER = Object.keys(ARMS);
 const WARM = 30, WIN = 10;
@@ -17,19 +17,19 @@ const PRESETS = [
     caption: "Where we started. With a single EPP replica the llm-d default sees every request, so its prefix index is complete and it also balances load. The ring places by hash alone: hot pods overload and TPOT breaks." },
   { label: "2 · Split across 2 EPPs", arms: ["ring-lf2.0", "llmd-default"], rate: 22, epp: 2,
     caption: "Same routers, but traffic is split across 2 EPP replicas, as in any HA deployment. Each default replica only indexes its own picks, so the replicas disagree about where prompts are cached and goodput collapses. The ring has no state, so it does not care." },
-  { label: "3 · KV-cache events", arms: ["ring-lf2.0", "llmd-default", "llmd-precise", "kv-sticky"], rate: 22, epp: 2,
-    caption: "Workers publish KV-cache events, so every EPP replica sees the same cache state. llm-d precise and our KV-sticky stay near 100% with the traffic split." },
-  { label: "4 · Worker restart", arms: ["ring-lf2.0", "llmd-default", "llmd-precise", "kv-sticky"], rate: 22, epp: 2,
+  { label: "3 · KV-cache events", arms: ["llmd-default", "ring-lf2.0", "kv-sticky", "kv-sticky2"], rate: 22, epp: 2,
+    caption: "Workers publish KV-cache events, so every EPP replica sees the same cache state. Both versions of our KV-sticky stay near 100% with the traffic split; v2's local accounting and KV-weighted load matter closer to capacity." },
+  { label: "4 · Worker restart", arms: ["llmd-default", "ring-lf2.0", "kv-sticky", "kv-sticky2"], rate: 22, epp: 2,
     event: "worker-restart", eventT: 60,
     caption: "At 60 s worker emu-0 restarts: its in-flight requests fail and its cache is empty. KV-event routers see the cache disappear and re-place; the default's own index still believes the pod holds the prompts." },
-  { label: "5 · EPP restart", arms: ["ring-lf2.0", "llmd-default", "llmd-precise", "kv-sticky"], rate: 22, epp: 2,
+  { label: "5 · EPP restart", arms: ["llmd-default", "ring-lf2.0", "kv-sticky", "kv-sticky2"], rate: 22, epp: 2,
     event: "epp-restart", eventT: 60,
     caption: "At 60 s EPP replica 0 is replaced and loses its in-memory state (the default's prefix index, the ring's counters). Barely visible: hot prompts are re-learned within seconds. Compare with experiment 2: losing state once is cheap; replicas disagreeing all the time is what hurts." },
-  { label: "6 · Traffic burst", arms: ["ring-lf2.0", "llmd-default", "llmd-precise", "kv-sticky"], rate: 16, epp: 2,
+  { label: "6 · Traffic burst", arms: ["llmd-default", "ring-lf2.0", "kv-sticky", "kv-sticky2"], rate: 16, epp: 2,
     event: "burst", eventT: 50, burstRate: 14,
     caption: "Traffic jumps from 16 to 30 req/s for 20 s from 50 s, well past capacity. Every router breaches; watch how fast each one recovers when the burst ends." },
-  { label: "7 · Slow KV events", arms: ["ring-lf2.0", "llmd-precise", "kv-sticky"], rate: 22, epp: 2, kvdelay: 2,
-    caption: "KV events reach the EPP 2 s late. KV-sticky also remembers its own recent picks for 2 s, so a burst of one prompt stays together; precise relies on the events alone." },
+  { label: "7 · Slow KV events", arms: ["ring-lf2.0", "kv-sticky", "kv-sticky2"], rate: 22, epp: 2, kvdelay: 2,
+    caption: "KV events reach the EPP 2 s late. KV-sticky remembers its own recent picks for 2 s, so a burst of one prompt stays together until the events arrive, and goodput barely moves." },
 ];
 const DEFAULTS = { arms: [], rate: 20, pods: 4, epp: 2, scale: 1, duration: 120, kvdelay: 0.05, event: "none", eventT: 60, burstRate: 14 };
 

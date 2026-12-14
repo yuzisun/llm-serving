@@ -15,7 +15,7 @@ def test_no_event_matches_the_simulator():
 
 
 def test_worker_restart_fails_in_flight_requests_and_empties_the_cache():
-    d = run("llmd-precise", rate=16, duration=30, events=[{"kind": "worker-restart", "t": 15, "pod": 1}])
+    d = run("kv-sticky2", rate=16, duration=30, events=[{"kind": "worker-restart", "t": 15, "pod": 1}])
     r = d["requests"]
     failed = [i for i in range(len(r["at"])) if r["ttft"][i] is None]
     assert failed and all(r["pod"][i] == 1 for i in failed)
@@ -23,7 +23,7 @@ def test_worker_restart_fails_in_flight_requests_and_empties_the_cache():
 
 
 def test_epp_restart_keeps_every_arm_running():
-    for arm in ("ring-lf2.0", "llmd-default", "kv-sticky", "llmd-precise"):
+    for arm in ("ring-lf2.0", "llmd-default", "kv-sticky", "kv-sticky2"):
         d = run(arm, rate=12, duration=25, events=[{"kind": "epp-restart", "t": 12}])
         assert all(t is not None for t in d["requests"]["ttft"]), arm
 
