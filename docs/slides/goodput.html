@@ -348,25 +348,6 @@ Random placement collapses to 3%, so affinity is most of the game. The first com
 :::
 
 ---
-kicker: Steps 2–6
----
-
-## Improving the ring, and what it taught
-
-| Step | Tried | Result | Decision |
-|---|---|---|---|
-| 2 | Per-request attribution | TPOT misses come from ==cache-miss prefill on the pod decoding them== | kept |
-| 3 | Prefill cost ×0.5 / ×2 | Every router passes / fails at 20 req/s | headline = capacity at ≥ 95% |
-| 4 | 200 simulated pod layouts | Ring mean 86%, worst 37%; bounded ×2 + hot-key copies 94% / 79% | kept; ~5 pts behind default |
-| 5 | Load-aware ring variants | No gain; "least-loaded first, then stay" matches the default | dropped |
-| 6 | Agree without shared state | Better balance → less agreement → worse split goodput (46% agree: 73%) | ==negative result== |
-
-::: notes
-Instrumentation came first so later explanations would be measured, not guessed. The cost sweep showed a fixed rate is a poor yardstick. Step 4: pod names decide which popular keys share a pod, and bad layouts are common; bounding at twice the mean load and giving the hottest prompt several ring positions trims the worst cases, but the average gap to the default stayed. Step 5: neither ring-as-a-score nor a scraped-load walk beat the bounded ring; a diagnostic policy with no prefix scorer, put a new key on the least-loaded pod and keep it there, matched the default, which explained both its strength and its weakness: the table of where keys live is per replica. Step 6: replicas computing the same load-aware placement without talking amplify small differences; split goodput tracks agreement almost exactly.
-:::
-
-
----
 layout: statement
 ---
 # The router needs shared cache state, not a better hash
@@ -383,16 +364,13 @@ kicker: Steps 7–8
 
 ## KV-cache events: simulator, then cluster
 
-::: chart type=line title="Cluster goodput, mean of 4 runs (one per lane), prefill ×1 (%)" view=chart
-```csv
-Rate (req/s),llm-d default,KV-sticky (ours)
-22,58.8,99.5
-24,3.0,97.1
-26,5.1,54.7
-```
-:::
+| Cluster goodput, mean of 4 runs (one per lane) | 22 req/s | 24 req/s | 26 req/s |
+|---|---|---|---|
+| llm-d default (traffic split across 2 EPPs) | 58.8% | 3.0% | 5.1% |
+| KV-sticky (ours, KV events) | ==99.5%== | ==97.1%== | 54.7% |
 
-Simulator first: capacity with split traffic 18 → ==27 req/s==. Cluster: KV-sticky holds ≥ 95% in every run up to 24 req/s
+- **Simulator first:** split-traffic capacity at ≥ 95% goodput rises from 18 to ==27 req/s==
+- **Cluster:** KV-sticky holds ≥ 95% in every run up to 24 req/s; the default collapses once traffic splits
 
 ::: notes
 In the simulator, pods publish their cached blocks every 50 ms and both replicas read the same view; capacity at 95% goodput with traffic split went from 18 requests per second for both the default and the best ring to 27 for KV-sticky. For the cluster the emulator gained a ZMQ publisher and a render endpoint, and the EPP uses llm-d's stock token producer, KV-event source and block index, with our scorer on top. Thirty-six cluster runs, each router on every lane. The default's split collapse is very consistent: at 22 req/s it scores 95–98% with one replica and 20–22% when traffic splits. At 24 requests per second goodput goes from 3% to 97%.
