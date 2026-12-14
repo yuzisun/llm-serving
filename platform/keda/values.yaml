@@ -1,0 +1,14 @@
+# KEDA v2.21.1 (chart kedacore/keda 2.21.1) on GKE Autopilot.
+# Autopilot sets limits = requests, so state both explicitly instead of the chart's 100m / 1 CPU split.
+image:
+  pullPolicy: IfNotPresent
+resources:
+  operator:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: 250m, memory: 256Mi}
+  metricServer:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: 250m, memory: 256Mi}
+  webhooks:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: 100m, memory: 128Mi}
