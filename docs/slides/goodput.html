@@ -413,11 +413,11 @@ kicker: Step 9
 | Worker rolling update | 0–17 / 0–12% | 29–53 / 31–35 s | 0% |
 
 - The ring ==wins no scenario== and recovers slowest: retired to a baseline
-- Errors only when an **EPP replica dies**: its streams are cut mid-response
-- Worker rollouts: requests still reach a pod 7–10 s after it goes unready (none failed)
+- Errors only when an **EPP replica dies**: its ext_proc streams are cut mid-response
+- **Fix:** longer EPP grace period + preStop delay, so it ==drains its streams before exiting==
 
 ::: notes
-Two runs per cell. EPP events ran at 20 requests per second, worker events at 16; capacity with four workers is about 24. The errors appear only when an endpoint-picker replica goes away. Envoy keeps an ext_proc stream to the EPP for the whole request, including the response, because the EPP watches the response to release load at end of stream; when that EPP dies, Envoy fails the requests it was processing, even mid-stream. Candidate fixes: don't process response bodies, or let Envoy fail open on the response path. Worker events show zero errors because workers drain gracefully on SIGTERM. The worker-rollout dip is a lifecycle issue: the endpoint picker keeps sending to a terminating pod for several seconds; a preStop delay should close that gap. The llm-d default was not in these runs: it already collapses on split traffic in steady state. KV-sticky v2 was not either; warm-up speed matters most in exactly these scenarios, so it is worth repeating.
+Two runs per cell. EPP events ran at 20 requests per second, worker events at 16; capacity with four workers is about 24. The errors appear only when an endpoint-picker replica goes away. Envoy keeps an ext_proc stream to the EPP for the whole request, including the response, because the EPP watches the response to release load at end of stream; when that EPP dies, Envoy fails the requests it was processing, even mid-stream. The fix for planned events, a delete or a rolling restart, is the same one the workers already use: on SIGTERM the pod should leave the Service first and then keep serving the streams it holds. That means a preStop delay of a few seconds, so Envoy stops opening new streams to it, and a termination grace period longer than the longest request, instead of the current 30 seconds. Workers show zero errors for exactly this reason: they drain gracefully on SIGTERM. A crash cannot be drained; for that case the remaining options are to stop processing response bodies in the EPP, or to let Envoy fail open on the response path. This fix has not been measured yet. The llm-d default was not in these runs: it already collapses on split traffic in steady state. KV-sticky v2 was not either; warm-up speed matters most in exactly these scenarios, so it is worth repeating.
 :::
 
 ---
@@ -552,7 +552,7 @@ If asked what I would do differently: start with long runs scored after warm-up 
 - Tokenize inside the EPP, not over HTTP (~5 ms); OpenTelemetry traces
 - Worker autoscaling with KEDA (installed) on its own lane
 - Capacity at prefill ×0.5 and ×2; why the cluster knee sits below the simulator's
-- Fix the EPP-restart errors: fail open or skip response processing on the EPP path
+- Fix the EPP-restart errors: longer EPP grace period + preStop delay, then re-run the EPP disruptions
 
 [Results page](../index.html) · plan and raw findings: `docs/GOODPUT-PLAN.md` {.meta}
 
