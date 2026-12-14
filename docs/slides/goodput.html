@@ -499,53 +499,6 @@ How this is measured: the emulator now stamps each response with its own timings
 :::
 
 ---
-## Sanity checks: quality, reliability, safety
-
-|||
-### Results can be trusted
-
-- No lost requests; 0% errors in normal runs
-- Routing can't change answers: a cache hit only reuses work for identical tokens
-- Go plugin matches the Python reference: 100% same placements
-- Parallel copies don't interfere: same goodput alone or together
-- Criteria fixed in advance; claims need 4-minute runs
-
-|||
-### Safe to operate
-
-- Safe fallback: no cache info → least busy pod
-- Errors only when a picker replica stops (0–1.4%), none for worker changes
-- `guard-context.sh` blocks every command aimed at another cluster
-- Memory limits on every pod; 1 CPU per worker
-
-::: notes
-The brief asks for a quality, reliability or safety sanity check. Quality: a router cannot change what the model says, only where it runs; vLLM's chained block hashes mean a cache hit is only possible for identical leading tokens. Reliability: the error rates, the parity checks between our Python reference and the Go plugin, the lane interference check, and pre-registration. Safety: the plugin degrades to plain least-loaded routing when it has no cache information, and every cluster command goes through a guard that refuses any other kube context. The one reliability gap we found is the EPP-restart errors, which miss the 0.5% target and are first on the next-steps list.
-:::
-
----
-## What I learned
-
-|||
-### About routing
-
-- **Information beats cleverness:** shared cache state fixed what hashing could not
-- **Pickers must agree** on where prompts live
-- Adding up scores can **outvote the cache** under load
-- Failure errors came from **picker shutdowns**, not routing
-
-|||
-### About method
-
-- Pick the metric first: highest load that meets the SLO, not one rate
-- **Warm-up ≠ steady state:** short runs from empty caches produced a false win
-- A simulator screens; ==the cluster decides==
-- With an agent, build the checks into the loop and keep negative results
-
-::: notes
-If asked what I would do differently: start with long runs scored after warm-up from day one, and pre-register the comparison, which we did, but also the run length. The biggest technical lesson is that the hard part of LLM routing with several pickers is keeping their view of the caches consistent; KV-cache events solve that, and after that the scoring rule matters much less than we expected.
-:::
-
----
 
 ## Next: from human direction to a self-improving loop
 
@@ -580,23 +533,6 @@ section: Appendix
 layout: section
 ---
 # Appendix: details for questions
-
----
-## Why the default collapses when both pickers share traffic
-
-| Lane (20 req/s) | Picker replicas used | Goodput | Cache hit rate | Pods caching each top-10 prompt |
-|---|---|---|---|---|
-| a | ==both== | 47.7% | 61.8% | 3.9 |
-| b | one | 99.0% | 78.6% | 1.2 |
-| c | one | 100.0% | 79.2% | 1.1 |
-| d | one | 99.5% | 78.6% | 1.3 |
-
-- The default's prefix index is **built from each replica's own past picks**
-- Shared traffic: each replica sees half the requests, so popular prompts end up cached on ==nearly every pod== → more misses, more prefill
-
-::: notes
-Same router, same workload, four lanes: the only difference is whether Envoy happened to send all requests to one EPP replica or spread them, which depends on how its long-lived gRPC connections landed after the EPP restarted. KV-cache events remove the problem because the index comes from the pods, not from the picker's own history.
-:::
 
 ---
 ## How the disruption tests run
